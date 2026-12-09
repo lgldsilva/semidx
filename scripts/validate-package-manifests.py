@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Structural validation for rendered package manifests (AUR, Snap, winget).
+"""Structural validation for rendered package manifests (AUR, Snap, winget, Chocolatey).
 
 Used by the release workflow's validate-package-manifests job and locally:
   python3 scripts/validate-package-manifests.py <rendered-dir>
@@ -14,11 +14,23 @@ import tempfile
 from pathlib import Path
 
 SHA256 = re.compile(r"^[a-f0-9]{64}$")
+PLACEHOLDER = re.compile(r"@[A-Z0-9_]+@")
 
 
 def fail(message: str) -> None:
     print(f"error: {message}", file=sys.stderr)
     sys.exit(1)
+
+
+def check_no_placeholders(root: Path) -> None:
+    """No template placeholder may survive rendering."""
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        match = PLACEHOLDER.search(text)
+        if match:
+            fail(f"{path}: unreplaced template placeholder {match.group(0)}")
 
 
 def resolve_root(raw: str) -> Path:
@@ -135,6 +147,62 @@ def validate_winget(root: Path) -> None:
         print(f"ok: {installer} ({label})")
 
 
+def validate_chocolatey(root: Path) -> None:
+    import xml.etree.ElementTree as ET
+
+    base = root / "chocolatey"
+    nuspec = base / "semidx.nuspec"
+    install = base / "tools" / "chocolateyinstall.ps1"
+    uninstall = base / "tools" / "chocolateyuninstall.ps1"
+    for path in (nuspec, install, uninstall):
+        if not path.is_file():
+            fail(f"{path}: missing")
+
+    try:
+        tree = ET.parse(nuspec)
+    except ET.ParseError as exc:
+        fail(f"{nuspec}: invalid XML: {exc}")
+    meta = tree.getroot().find(
+        "{http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd}metadata"
+    )
+    if meta is None:
+        fail(f"{nuspec}: missing metadata element")
+    fields = {child.tag.rsplit("}", 1)[-1]: (child.text or "") for child in meta}
+    for key in ("id", "version", "description", "projectUrl"):
+        if not fields.get(key):
+            fail(f"{nuspec}: missing metadata field {key}")
+    if fields["id"] != "semidx":
+        fail(f"{nuspec}: unexpected package id {fields['id']}")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", fields["version"]):
+        fail(f"{nuspec}: version is not X.Y.Z: {fields['version']}")
+
+    text = install.read_text(encoding="utf-8")
+    for arch in ("amd64", "arm64"):
+        if f"semidx_{fields['version']}_windows_{arch}.zip" not in text:
+            fail(f"{install}: missing URL for windows {arch}")
+    # Anchored SHA256 cannot be used with findall across a multiline file.
+    hashes = [h.lower() for h in re.findall(r"\b[a-f0-9]{64}\b", text)]
+    if len(hashes) != 2:
+        fail(f"{install}: expected exactly 2 SHA-256 checksums, found {len(hashes)}")
+    if "checksumType" not in text or "'sha256'" not in text:
+        fail(f"{install}: checksumType must be sha256")
+    if "Install-ChocolateyZipPackage" not in text:
+        fail(f"{install}: missing Install-ChocolateyZipPackage call")
+    # Cross-check the pinned digests against checksums.txt when it sits beside
+    # the rendered dir (release workflow layout); standalone runs skip it.
+    checksums = root.parent / "checksums.txt"
+    if checksums.is_file():
+        known = {
+            line.split()[0].lower()
+            for line in checksums.read_text(encoding="utf-8").splitlines()
+            if len(line.split()) >= 2
+        }
+        for digest in hashes:
+            if digest not in known:
+                fail(f"{install}: sha256 {digest} not present in {checksums.name}")
+    print(f"ok: {nuspec} + tools scripts (2 sha256 pinned)")
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         print(f"usage: {sys.argv[0]} <rendered-dir>", file=sys.stderr)
@@ -142,9 +210,11 @@ def main() -> None:
     root = resolve_root(sys.argv[1])
     if not root.is_dir():
         fail(f"{root}: not a directory")
+    check_no_placeholders(root)
     validate_aur(root)
     validate_snap(root)
     validate_winget(root)
+    validate_chocolatey(root)
     print("all package manifests valid")
 
 

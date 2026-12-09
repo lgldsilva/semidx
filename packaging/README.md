@@ -88,6 +88,32 @@ The `winget-pkgs` pipeline validates manifests on the PR; after merge, the
 channel is considered live only after a `winget install Semidx.semidx` smoke
 test on a clean Windows machine.
 
+## Chocolatey
+
+The renderer produces a ready-to-pack package (`semidx.nuspec` +
+`tools/chocolateyinstall.ps1`) that installs the prebuilt Windows binaries
+(`semidx` + `chatrag`) from the immutable per-release zip archives, pinned with
+SHA-256 (x64 and arm64, selected via `PROCESSOR_ARCHITECTURE`). Publishing
+requires a [Chocolatey Community](https://community.chocolatey.org/) publisher
+account and goes through moderation:
+
+```sh
+cd /tmp/semidx-packages/chocolatey
+choco pack                       # builds semidx.<version>.nupkg from the rendered files
+choco push semidx.<version>.nupkg --source https://push.chocolatey.org/
+```
+
+Authenticate once with `choco apikey -k <api-key> -s https://push.chocolatey.org/`
+(the key comes from the publisher account page; it is a secret — never commit
+it). After moderation passes, the channel is live only after a
+`choco install semidx` + `choco upgrade semidx` smoke test on a clean Windows
+machine.
+
+Every stable release validates the rendered Chocolatey package structurally in
+CI (nuspec XML, required metadata, checksum pinning — the same
+`scripts/validate-package-manifests.py` gate as AUR/Snap/winget) and ships it
+inside the release's `semidx-vX.Y.Z-package-manifests.tar.gz` bundle.
+
 ## Homebrew and Scoop taps (auto-update)
 
 `.goreleaser.yaml` publishes `homebrew_casks:` (Casks/) and `scoops:` on every
