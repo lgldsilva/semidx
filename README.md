@@ -116,7 +116,8 @@ go install github.com/lgldsilva/semidx/cmd/semidx@latest
 | Homebrew / Scoop | Seeded | Tap/bucket repos exist for v0.44.9; smoke tests pending before live |
 | AUR (`yay` / `paru`) | Prepared | Verified PKGBUILD template; publication requires the AUR maintainer account |
 | Snap | Prepared | Verified manifest; publication requires Snap Store registration and classic-confinement review |
-| winget / Chocolatey | Planned | Upstream repository/review still required |
+| winget | Prepared | Verified 3-file manifests shipped per release; submission to `microsoft/winget-pkgs` pending |
+| Chocolatey | Prepared | Verified nuspec + install script shipped per release; publication requires a publisher account and moderation |
 | Flatpak | Not supported | A sandboxed desktop format is not appropriate for the CLI/server; see `packaging/README.md` |
 
 > Package-manager channels stay off the quickstart until a clean-machine

@@ -31,7 +31,9 @@ version="${tag#v}"
 
 for template in packaging/aur/PKGBUILD.in packaging/snap/snapcraft.yaml.in \
   packaging/winget/version.yaml.in packaging/winget/default.yaml.in \
-  packaging/winget/installer.yaml.in; do
+  packaging/winget/installer.yaml.in packaging/chocolatey/semidx.nuspec.in \
+  packaging/chocolatey/tools/chocolateyinstall.ps1.in \
+  packaging/chocolatey/tools/chocolateyuninstall.ps1.in; do
   if [ ! -r "$template" ]; then
     echo "package template is not readable: $template" >&2
     exit 66
@@ -89,7 +91,25 @@ render_winget "version.yaml.in" "Semidx.semidx.version.yaml"
 render_winget "default.yaml.in" "Semidx.semidx.yaml"
 render_winget "installer.yaml.in" "Semidx.semidx.installer.yaml"
 
-echo "Rendered AUR, Snap and winget manifests for $tag in $output_dir."
+mkdir -p "$output_dir/chocolatey/tools"
+
+sed \
+  -e "s|@VERSION@|$version|g" \
+  -e "s|@WIN_AMD64_SHA256@|$windows_amd64|g" \
+  -e "s|@WIN_ARM64_SHA256@|$windows_arm64|g" \
+  packaging/chocolatey/semidx.nuspec.in >"$output_dir/chocolatey/semidx.nuspec"
+sed \
+  -e "s|@VERSION@|$version|g" \
+  -e "s|@WIN_AMD64_SHA256@|$windows_amd64|g" \
+  -e "s|@WIN_ARM64_SHA256@|$windows_arm64|g" \
+  packaging/chocolatey/tools/chocolateyinstall.ps1.in \
+  >"$output_dir/chocolatey/tools/chocolateyinstall.ps1"
+# No placeholders in the uninstall stub; copy verbatim.
+cp packaging/chocolatey/tools/chocolateyuninstall.ps1.in \
+  "$output_dir/chocolatey/tools/chocolateyuninstall.ps1"
+
+echo "Rendered AUR, Snap, winget and Chocolatey manifests for $tag in $output_dir."
 echo "AUR: review, generate .SRCINFO with makepkg --printsrcinfo, then push to aur.archlinux.org."
 echo "Snap: build each architecture from snap/{amd64,arm64} with the publisher account."
 echo "winget: submit the winget/ manifests to microsoft/winget-pkgs under manifests/s/Semidx/semidx/<version>/."
+echo "Chocolatey: review chocolatey/, then choco pack + choco push with the publisher account."

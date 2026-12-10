@@ -197,12 +197,12 @@ jobs:
           curl --fail --location --proto "=https" --retry 3 --silent --show-error \
             --output checksums.txt \
             "https://github.com/${{ github.repository }}/releases/download/${TAG}/checksums.txt"
-      - name: Render AUR, Snap and winget manifests
+      - name: Render AUR, Snap, winget and Chocolatey manifests
         env:
           TAG: ${{ github.ref_name }}
         run: |
           scripts/render-package-manifests.sh "$TAG" checksums.txt package-manifests
-          tar -C package-manifests -czf "semidx-${TAG}-package-manifests.tar.gz" aur snap winget
+          tar -C package-manifests -czf "semidx-${TAG}-package-manifests.tar.gz" aur snap winget chocolatey
           sha256sum "semidx-${TAG}-package-manifests.tar.gz" \
             >"semidx-${TAG}-package-manifests.tar.gz.sha256"
       - name: Upload package manifests to release
@@ -264,7 +264,7 @@ jobs:
             cat namcap-report.txt >&2
             exit 1
           fi
-      - name: Validate Snap and winget manifests
+      - name: Validate Snap, winget and Chocolatey manifests
         run: |
           set -euo pipefail
           python3 scripts/validate-package-manifests.py package-manifests

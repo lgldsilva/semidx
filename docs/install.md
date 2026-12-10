@@ -69,17 +69,19 @@ Env overrides: `$env:SEMIDX_API`, `$env:SEMIDX_DOWNLOAD_BASE`, `$env:SEMIDX_BIN_
 
 Homebrew and Scoop taps are **seeded** (repos + package for v0.44.9) but not
 marked live yet — no clean-machine smoke test has passed, and GoReleaser does
-not auto-publish to them until `TAP_GITHUB_TOKEN` is configured. AUR and Snap
-have checksum-verified source templates under `packaging/`, but are not yet
-published: their stores require a maintainer account and review. `yay` is an
-AUR client, so it becomes available when the AUR package is published. Flatpak
-is intentionally unsupported for the headless CLI/server; details and the
-security rationale are in [`packaging/README.md`](../packaging/README.md).
+not auto-publish to them until `TAP_GITHUB_TOKEN` is configured. AUR, Snap,
+winget and Chocolatey have checksum-verified source templates under
+`packaging/`, but are not yet published: their stores require a maintainer
+account and review. `yay` is an AUR client, so it becomes available when the
+AUR package is published. Flatpak is intentionally unsupported for the headless
+CLI/server; details and the security rationale are in
+[`packaging/README.md`](../packaging/README.md).
 
 When a release is created from a `v*` tag, GitHub Releases also receives an
 `semidx-vX.Y.Z-package-manifests.tar.gz` bundle plus its SHA-256 file. It
-contains the rendered AUR and Snap inputs for that exact release; maintainers
-must still publish them through the respective account and review flow.
+contains the rendered AUR, Snap, winget and Chocolatey inputs for that exact
+release; maintainers must still publish them through the respective account
+and review flow.
 
 Until a channel is **live**, use the universal installers, GitHub Releases,
 GHCR or `go install`.

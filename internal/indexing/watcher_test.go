@@ -443,15 +443,9 @@ func TestHandleEventWrite(t *testing.T) {
 		fsnotify.Event{Name: goFile, Op: fsnotify.Write},
 		timers, 20*time.Millisecond)
 
-	time.Sleep(2 * time.Second)
-
-	fs.mu.Lock()
-	chunkCount := len(fs.embedded) + len(fs.textOnly)
-	fs.mu.Unlock()
-
-	if chunkCount == 0 {
-		t.Error("Write event should have triggered indexed")
-	}
+	// Poll instead of a fixed Sleep: the debounce timer + indexFile can take
+	// longer than 2s on a loaded CI runner (shuffled, -race).
+	waitForDebounceChunks(t, fs, 10*time.Second)
 }
 
 func TestHandleEventRemove(t *testing.T) {
