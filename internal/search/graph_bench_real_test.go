@@ -253,13 +253,17 @@ func benchGraphRAG(b *testing.B, numFiles int, req Request, want []string) {
 		if resp == nil || resp.Route != "keyword" || !resp.Keyword || resp.Fallback || len(resp.Results) != len(want) {
 			b.Fatalf("unexpected keyword response: %+v, want %d hits", resp, len(want))
 		}
-		for i, hit := range resp.Results {
-			if hit.FilePath != want[i] || hit.Content == "" || hit.FileHash == "" {
-				b.Fatalf("hit %d: got %+v, want content for %s", i, hit, want[i])
-			}
-			if (hit.Source != "keyword" || hit.GraphDepth != 0) && (hit.Source != "graph" || hit.GraphDepth <= 0) {
-				b.Fatalf("hit %d: invalid source %q at depth %d", i, hit.Source, hit.GraphDepth)
-			}
+		checkGraphHits(b, resp.Results, want)
+	}
+}
+
+func checkGraphHits(b *testing.B, hits []store.SearchResult, want []string) {
+	for i, hit := range hits {
+		if hit.FilePath != want[i] || hit.Content == "" || hit.FileHash == "" {
+			b.Fatalf("hit %d: got %+v, want content for %s", i, hit, want[i])
+		}
+		if (hit.Source != "keyword" || hit.GraphDepth != 0) && (hit.Source != "graph" || hit.GraphDepth <= 0) {
+			b.Fatalf("hit %d: invalid source %q at depth %d", i, hit.Source, hit.GraphDepth)
 		}
 	}
 }
