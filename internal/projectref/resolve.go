@@ -57,10 +57,29 @@ func ResolveInList(ctx context.Context, ref, cwd string, projects []store.Projec
 // that case, but the lexical path and stored identities still need checking.
 // Never cache the result: a checkout may appear between requests.
 func gitInfoForRef(ctx context.Context, ref string) gitmeta.Info {
-	if _, err := os.Stat(ref); os.IsNotExist(err) {
+	if missingProjectName(ref) {
 		return gitmeta.Info{}
 	}
 	return gitmeta.Resolve(ctx, ref)
+}
+
+// Restrict the shortcut to a single local name. Leave paths and symlinks
+// to Git, without following any links during the existence check.
+func missingProjectName(ref string) bool {
+	if !filepath.IsLocal(ref) || filepath.Base(ref) != ref || ref == "." {
+		return false
+	}
+	// Match gitexec.Run exclusions before touching the filesystem.
+	if strings.Contains(ref, "..") || strings.HasPrefix(ref, "-") || strings.HasPrefix(ref, "~") {
+		return false
+	}
+	root, err := os.OpenRoot(".")
+	if err != nil {
+		return false
+	}
+	defer func() { _ = root.Close() }()
+	_, err = root.Lstat(ref)
+	return os.IsNotExist(err)
 }
 
 func lookupByPathOrIdentity(ctx context.Context, db store.IndexStore, arg string) *store.Project {

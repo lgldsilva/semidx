@@ -68,3 +68,25 @@ func installGitProbe(t *testing.T) string {
 	}
 	return dir
 }
+
+func TestPathReferencesKeepGitProbe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX git stub")
+	}
+	dir := installGitProbe(t)
+	t.Chdir(dir)
+	if err := os.Symlink("../missing-target", "link"); err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range []string{"../missing", "-option", "~home", "."} {
+		if missingProjectName(ref) {
+			t.Errorf("unexpected shortcut for %q", ref)
+		}
+	}
+	for _, ref := range []string{"nested/missing", filepath.Join(dir, "absent"), "link"} {
+		gitInfoForRef(t.Context(), ref)
+		if err := os.Remove(filepath.Join(dir, "probed")); err != nil {
+			t.Errorf("expected original Git lookup for %q: %v", ref, err)
+		}
+	}
+}
