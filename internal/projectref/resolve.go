@@ -53,8 +53,18 @@ func ResolveInList(ctx context.Context, ref, cwd string, projects []store.Projec
 	return resolveInList(ref, cwd, projects)
 }
 
+// A project name often has no matching directory. Git -C cannot resolve
+// that case, but the lexical path and stored identities still need checking.
+// Never cache the result: a checkout may appear between requests.
+func gitInfoForRef(ctx context.Context, ref string) gitmeta.Info {
+	if _, err := os.Stat(ref); os.IsNotExist(err) {
+		return gitmeta.Info{}
+	}
+	return gitmeta.Resolve(ctx, ref)
+}
+
 func lookupByPathOrIdentity(ctx context.Context, db store.IndexStore, arg string) *store.Project {
-	if gi := gitmeta.Resolve(ctx, arg); gi.IsGit {
+	if gi := gitInfoForRef(ctx, arg); gi.IsGit {
 		if p, err := db.GetProjectByIdentity(ctx, gi.Identity); err == nil {
 			return p
 		}
@@ -68,7 +78,7 @@ func lookupByPathOrIdentity(ctx context.Context, db store.IndexStore, arg string
 }
 
 func lookupInListByPathOrIdentity(ctx context.Context, arg string, projects []store.Project) *store.Project {
-	if gi := gitmeta.Resolve(ctx, arg); gi.IsGit {
+	if gi := gitInfoForRef(ctx, arg); gi.IsGit {
 		if p := findByIdentity(projects, gi.Identity); p != nil {
 			return p
 		}

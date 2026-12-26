@@ -14,8 +14,8 @@ import (
 )
 
 // vocabularies defines deliberately isolated vocabularies for each depth level.
-// Only file 0 (main.go) shares words with the query. Files 1+ use different
-// vocabularies so keyword search cannot find them — only graph expansion can.
+// Every fifth file, starting with main.go, shares words with the query.
+// The other files are reachable only through graph expansion.
 var vocabularies = []string{
 	"entry point handles incoming request", // file 0: shares words with query
 	"dispatcher routes data packets",       // file 1: completely different words
@@ -187,9 +187,9 @@ func TestGraphRAGRealCompare(t *testing.T) {
 	graphRecall := float64(graphFound) / float64(len(relevant))
 
 	t.Logf("========== COMPARATIVE (real SQLite, vocab-isolated) ==========")
-	t.Logf("  Fixture: 5 files, main → pkg0 → pkg1 → pkg2 → pkg3")
+	t.Logf("  Fixture: 5 files, main → pkg1 → pkg2 → pkg3 → pkg4")
 	t.Logf("  Query:   %q", query)
-	t.Logf("  Relevant: %d files (main, pkg0, pkg1 — reachable within 2 hops)", len(relevant))
+	t.Logf("  Relevant: %d files (main, pkg1, pkg2 — reachable within 2 hops)", len(relevant))
 	t.Logf("")
 	t.Logf("  WITHOUT GRAPH:  %d results, %d/%d relevant, recall=%.0f%%",
 		len(respNo.Results), baselineFound, len(relevant), baselineRecall*100)
@@ -211,58 +211,56 @@ func TestGraphRAGRealCompare(t *testing.T) {
 
 // BenchmarkGraphRAG_RealDisabled — real SQLite, keyword search, no graph.
 func BenchmarkGraphRAG_RealDisabled(b *testing.B) {
-	b.ReportAllocs()
-	st, _, _, cleanup := buildBenchFixture(b, 5)
-	defer cleanup()
-
-	svc := NewService(st, nil)
-	svc.emb = &benchFakeEmbedder{vec: []float32{1, 2, 3}, dims: 3}
-	ctx := context.Background()
-
-	b.ResetTimer()
-	for b.Loop() {
-		_, _ = svc.Search(ctx, Request{
-			Project: "bench", Query: "entry point handles request",
-			TopK: 5, KeywordOnly: true, Graph: false,
-		})
-	}
+	benchGraphRAG(b, 5, Request{TopK: 5}, []string{"main.go"})
 }
 
 // BenchmarkGraphRAG_RealEnabled — real SQLite, keyword search, with graph.
 func BenchmarkGraphRAG_RealEnabled(b *testing.B) {
-	b.ReportAllocs()
-	st, _, _, cleanup := buildBenchFixture(b, 5)
-	defer cleanup()
-
-	svc := NewService(st, nil)
-	svc.emb = &benchFakeEmbedder{vec: []float32{1, 2, 3}, dims: 3}
-	ctx := context.Background()
-
-	b.ResetTimer()
-	for b.Loop() {
-		_, _ = svc.Search(ctx, Request{
-			Project: "bench", Query: "entry point handles request",
-			TopK: 5, KeywordOnly: true, Graph: true, GraphMaxDepth: 2,
-		})
-	}
+	benchGraphRAG(b, 5, Request{TopK: 5, Graph: true, GraphMaxDepth: 2},
+		[]string{"main.go", "pkg1/a1.go", "pkg2/a2.go"})
 }
 
 // BenchmarkGraphRAG_RealScaled — 20-file chain, with graph.
 func BenchmarkGraphRAG_RealScaled(b *testing.B) {
+	// The vocabulary repeats every five files. Four keyword hits precede
+	// seven one-hop neighbours and the first three two-hop neighbours by path.
+	benchGraphRAG(b, 20, Request{TopK: 10, Graph: true, GraphMaxDepth: 3}, []string{
+		"main.go", "pkg5/a5.go", "pkg10/a10.go", "pkg15/a15.go",
+		"pkg1/a1.go", "pkg11/a11.go", "pkg14/a14.go", "pkg16/a16.go",
+		"pkg4/a4.go", "pkg6/a6.go", "pkg9/a9.go",
+		"pkg12/a12.go", "pkg13/a13.go", "pkg17/a17.go",
+	})
+}
+
+func benchGraphRAG(b *testing.B, numFiles int, req Request, want []string) {
+	b.Helper()
 	b.ReportAllocs()
-	st, _, _, cleanup := buildBenchFixture(b, 20)
+	st, _, _, cleanup := buildBenchFixture(b, numFiles)
 	defer cleanup()
 
 	svc := NewService(st, nil)
 	svc.emb = &benchFakeEmbedder{vec: []float32{1, 2, 3}, dims: 3}
 	ctx := context.Background()
+	req.Project = "bench"
+	req.Query = "entry point handles request"
+	req.KeywordOnly = true
 
-	b.ResetTimer()
 	for b.Loop() {
-		_, _ = svc.Search(ctx, Request{
-			Project: "bench", Query: "entry point handles request",
-			TopK: 10, KeywordOnly: true, Graph: true, GraphMaxDepth: 3,
-		})
+		resp, err := svc.Search(ctx, req)
+		if err != nil {
+			b.Fatalf("Search: %v", err)
+		}
+		if resp == nil || resp.Route != "keyword" || !resp.Keyword || resp.Fallback || len(resp.Results) != len(want) {
+			b.Fatalf("unexpected keyword response: %+v, want %d hits", resp, len(want))
+		}
+		for i, hit := range resp.Results {
+			if hit.FilePath != want[i] || hit.Content == "" || hit.FileHash == "" {
+				b.Fatalf("hit %d: got %+v, want content for %s", i, hit, want[i])
+			}
+			if (hit.Source != "keyword" || hit.GraphDepth != 0) && (hit.Source != "graph" || hit.GraphDepth <= 0) {
+				b.Fatalf("hit %d: invalid source %q at depth %d", i, hit.Source, hit.GraphDepth)
+			}
+		}
 	}
 }
 
