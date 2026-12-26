@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -41,22 +42,25 @@ func TestCircuitBreakerBlocksAfterThreshold(t *testing.T) {
 }
 
 func TestCircuitBreakerHalfOpenAfterCooldown(t *testing.T) {
-	cb := newCircuitBreaker(3, 1*time.Millisecond)
-
-	cb.recordFailure()
-	cb.recordFailure()
-	cb.recordFailure()
-
-	if ok, _ := cb.allow(); ok {
-		t.Fatal("expected immediate block after 3 failures")
-	}
-
-	// Wait for cooldown to expire.
-	time.Sleep(5 * time.Millisecond)
-
-	if ok, _ := cb.allow(); !ok {
-		t.Fatal("expected allow after cooldown (half-open)")
-	}
+	// Keep scheduler delays on busy runners from consuming the cooldown.
+	synctest.Test(t, func(t *testing.T) {
+		const cooldown = time.Millisecond
+		cb := newCircuitBreaker(3, cooldown)
+		for range 3 {
+			cb.recordFailure()
+		}
+		if ok, remaining := cb.allow(); ok || remaining != cooldown {
+			t.Fatalf("after trip: allow=%v, remaining=%v, want false and %v", ok, remaining, cooldown)
+		}
+		time.Sleep(cooldown - time.Nanosecond)
+		if ok, remaining := cb.allow(); ok || remaining != time.Nanosecond {
+			t.Fatalf("before expiry: allow=%v, remaining=%v, want false and 1ns", ok, remaining)
+		}
+		time.Sleep(time.Nanosecond)
+		if ok, remaining := cb.allow(); !ok || remaining != 0 {
+			t.Fatalf("at expiry: allow=%v, remaining=%v, want true and zero", ok, remaining)
+		}
+	})
 }
 
 func TestCircuitBreakerReopensAfterFailedProbe(t *testing.T) {
