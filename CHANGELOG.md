@@ -56,6 +56,8 @@ each GitHub Release.
   inaccessible directory and files relative to a parent of the pushed folder
   used to be reported as deleted; now only paths confirmed gone from disk, or
   excluded by an ignore rule, are removed and the rest are kept and reported.
+  That includes a path that cannot be checked under a parent folder, and the old
+  path of a file that has since become binary.
   The fix is in the CLI: update it on every machine that pushes; no server
   update is needed.
 - **Behaviour change:** in a git repository, `semidx push` stops with an error
@@ -63,7 +65,9 @@ each GitHub Release.
   on and could upload ignored files. Folders outside git are not affected.
 - `semidx push` applies ignore rules in repositories with submodules (git's
   refusal used to disable them all), removes the last file of a folder left
-  without indexable files, and fails when the server reports a failed deletion.
+  without indexable files, and fails when the server reports a failed deletion,
+  including that of an emptied file. A clone that is not a registered submodule
+  keeps following the rules of the repository it sits in.
 - Local indexing keeps stored files that a partial scan may have missed (a
   directory it could not list, ignore rules git could not fully apply) instead
   of pruning them.

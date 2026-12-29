@@ -86,14 +86,17 @@ func ScanProject(projectPath string, maxFiles int) (ScanResult, error) {
 		return ScanResult{}, err
 	}
 	ignored, ignoreErr := gitIgnoredPaths(projectPath, rels)
-	ignoredDirs, _ := gitIgnoredPaths(projectPath, unreadable)
+	ignoredDirs, dirsErr := gitIgnoredPaths(projectPath, unreadable)
+	if dirsErr != nil {
+		ignoredDirs = nil // not proven ignored: keep reporting them
+	}
 	files = dropIgnored(files, ignored, rels)
 	res := ScanResult{
 		Files:      files,
 		Total:      len(files),
 		Unreadable: dropIgnored(unreadable, ignoredDirs, unreadable),
 		GitIgnored: ignored,
-		IgnoreErr:  ignoreErr,
+		IgnoreErr:  errors.Join(ignoreErr, dirsErr),
 	}
 	if maxFiles > 0 && len(files) > maxFiles {
 		res.Files = files[:maxFiles]

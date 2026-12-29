@@ -97,11 +97,22 @@ func (s *pushServer) batch(w http.ResponseWriter, r *http.Request) {
 		delete(s.index, path)
 		deleted++
 	}
-	s.last = fmt.Sprintf(`"deleted":%d,"deleted_files":%d,"errors":%d,"error_count":%d`, deleted, deleted, failed, failed)
+	indexed := 0
 	for _, f := range body.Files {
 		s.posts = append(s.posts, f.Path)
+		if f.Path == s.stuck {
+			failed++
+			continue
+		}
+		indexed++
+		if strings.TrimSpace(f.Content) == "" {
+			delete(s.index, f.Path)
+			continue
+		}
 		s.index[f.Path] = indexing.ContentHash([]byte(f.Content))
 	}
+	s.last = fmt.Sprintf(`"indexed":%d,"files_indexed":%d,"deleted":%d,"deleted_files":%d,"errors":%d,"error_count":%d`,
+		indexed, indexed, deleted, deleted, failed, failed)
 	if r.URL.Query().Get("sync") != "true" {
 		w.WriteHeader(http.StatusAccepted)
 	}
@@ -363,10 +374,14 @@ func TestPushAppliesIgnoreRulesAcrossSubmodules(t *testing.T) {
 	gitRun(t, lib, "commit", "-qm", "init")
 	gitInit(t, root)
 	gitRun(t, root, "submodule", "add", "-q", lib, "deps/lib")
-	writeTree(t, root, "a.md", "outer.md", "deps/lib/inner.md", "deps/lib/deep/y.md")
-	writeRaw(t, "outer.md\n", root, ".gitignore")
+	writeTree(t, root, "a.md", "outer.md", "deps/lib/inner.md", "deps/lib/deep/y.md", "scratch/credentials.json", "loose/z.md")
+	for _, clone := range []string{"scratch", "loose"} { // not submodules: the outer rules apply
+		gitInit(t, filepath.Join(root, clone))
+	}
+	writeTree(t, root, "loose/outer.md")
+	writeRaw(t, "outer.md\nscratch/\n", root, ".gitignore")
 	s.push(t, root)
-	s.want(t, "a.md", "deps/lib/x.md", "deps/lib/deep/y.md")
+	s.want(t, "a.md", "deps/lib/x.md", "deps/lib/deep/y.md", "loose/z.md")
 }
 
 // Rules by directory name and file type exclude indexed files the same way.
@@ -488,6 +503,108 @@ func TestPushNamesakeInParent(t *testing.T) {
 	}
 }
 
+// TestPushSubfolderKeepsUncheckableParentFiles is a regression test: a path that
+// could not be checked under the parent was deleted.
+func TestPushSubfolderKeepsUncheckableParentFiles(t *testing.T) {
+	t.Parallel()
+	for mode, args := range pushModes {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			s, root := newPushServer(t), t.TempDir()
+			writeTree(t, root, "private/a.md", "docs/b.md")
+			s.push(t, root)
+			deny(t, root, "private")
+			s.push(t, filepath.Join(root, "docs"), append([]string{"--docs"}, args...)...)
+			if got := s.paths(); !slices.Contains(got, "private/a.md") {
+				t.Errorf("indexed paths = %v, want private/a.md kept", got)
+			}
+		})
+	}
+}
+
+// TestPushSubfolderKeepsVersionItCannotReplace is a regression test: a file that
+// became binary has a hash but no content to send, so deleting its old path
+// removed the only searchable version.
+func TestPushSubfolderKeepsVersionItCannotReplace(t *testing.T) {
+	t.Parallel()
+	for mode, args := range pushModes {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			s, root := newPushServer(t), t.TempDir()
+			writeTree(t, root, "sub/a.txt")
+			s.push(t, root)
+			writeRaw(t, "a\x00b\x00", root, "sub/a.txt")
+			s.push(t, filepath.Join(root, "sub"), append([]string{"--docs"}, args...)...)
+			s.want(t, "sub/a.txt")
+		})
+	}
+}
+
+// The server refuses sensitive files embedded by the client, so they do not
+// replace the version under the old path either.
+func TestPushEmbeddedKeepsSensitiveVersion(t *testing.T) {
+	t.Parallel()
+	s, root := newPushServer(t), t.TempDir()
+	writeTree(t, root, "sub/credentials.json")
+	s.push(t, root)
+	s.stuck = "credentials.json"
+	s.push(t, filepath.Join(root, "sub"), "--docs", "--embed-locally")
+	s.want(t, "sub/credentials.json")
+}
+
+// TestPushSubfolderDropsIgnoredFile is a regression test: a file proven ignored
+// stayed searchable because the rest of the index points to the parent.
+func TestPushSubfolderDropsIgnoredFile(t *testing.T) {
+	t.Parallel()
+	for mode, args := range pushModes {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			s, root := newPushServer(t), t.TempDir()
+			gitInit(t, root)
+			writeTree(t, root, "a.md", "sub/b.md", "sub/secret.json")
+			s.push(t, root)
+			writeRaw(t, "secret.json\n", root, "sub/.gitignore")
+			for range 2 {
+				s.push(t, filepath.Join(root, "sub"), append([]string{"--docs"}, args...)...)
+				s.want(t, "a.md", "b.md", "sub/b.md")
+			}
+		})
+	}
+}
+
+// TestPushFailsWhenServerCannotEmpty is a regression test: an emptied file is
+// removed through its empty content, and a failure there ended as a success. An
+// indexing error in the same push is still not a failed removal.
+func TestPushFailsWhenServerCannotEmpty(t *testing.T) {
+	t.Parallel()
+	for mode, args := range pushModes {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			s, root := newPushServer(t), t.TempDir()
+			writeTree(t, root, "a.md", "secret.md", "empty.md")
+			s.push(t, root)
+			writeTree(t, root, "b.md", "c.md")
+			writeRaw(t, "", root, "secret.md")
+			s.posts = nil
+			writeRaw(t, "\n", root, "empty.md")
+			s.stuck = "b.md"
+			if err := s.tryPush(root, args...); err != nil {
+				t.Errorf("push = %v, want an indexing error only reported", err)
+			}
+			if s.posts[0] == "b.md" || s.posts[0] == "c.md" {
+				t.Errorf("posts = %v, want the emptied files first", s.posts)
+			}
+			s.want(t, "a.md", "c.md")
+			s.index["secret.md"], s.stuck = "h", "secret.md"
+			writeTree(t, root, "late.md")
+			if err := s.tryPush(root, args...); err == nil || !strings.Contains(err.Error(), "delete 1 of 2") {
+				t.Errorf("push = %v, want the failed removal reported", err)
+			}
+			s.want(t, "a.md", "b.md", "c.md", "late.md", "secret.md") // the rest still goes
+		})
+	}
+}
+
 // A path that leads back into the pushed folder is only dropped when this push
 // covers the file it leads to.
 func TestPushSubfolderKeepsFilesItDidNotCover(t *testing.T) {
@@ -550,6 +667,8 @@ func TestPushFailsWhenServerCannotDelete(t *testing.T) {
 			mustRemove(t, root, "stuck.md")
 			writeTree(t, root, "b.md", "c.md")
 			s.stuck = "stuck.md"
+			s.index["blank.md"] = "h" // emptied: its removal goes ahead
+			writeRaw(t, "", root, "blank.md")
 			err := s.tryPush(root, args...)
 			if err == nil || !strings.Contains(err.Error(), "delete 1 of 2") {
 				t.Errorf("push = %v, want the failed deletion reported", err)
@@ -588,12 +707,12 @@ func TestConfirmDeletedWhenTreeVanishes(t *testing.T) {
 	root := t.TempDir()
 	p := &pusher{tgt: indexTarget{indexPath: root}, projectFiles: []string{"a.md"}}
 	diff := &client.DiffResponse{Deleted: []string{"gone.md"}}
-	hashes := map[string]string{"a.md": "h"}
-	if got := p.confirmDeleted(context.Background(), diff, hashes); len(got) != 0 {
+	contents := map[string]string{"a.md": "text"}
+	if got := p.confirmDeleted(context.Background(), diff, contents); len(got) != 0 {
 		t.Errorf("no pushed file is on disk any more, yet %v would be deleted", got)
 	}
 	writeTree(t, root, "a.md")
-	if got := p.confirmDeleted(context.Background(), diff, hashes); !slices.Equal(got, diff.Deleted) {
+	if got := p.confirmDeleted(context.Background(), diff, contents); !slices.Equal(got, diff.Deleted) {
 		t.Errorf("confirmDeleted = %v, want %v", got, diff.Deleted)
 	}
 }

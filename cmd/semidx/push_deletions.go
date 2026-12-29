@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/lgldsilva/semidx/internal/gitmeta"
 	"github.com/lgldsilva/semidx/pkg/client"
@@ -20,8 +22,8 @@ const maxListedPaths = 5
 // the inventory it received, but a path can be absent because it was unreadable,
 // cut by --max-files, under an inaccessible directory or relative to another
 // root. The check is done here so it also protects indexes on servers that
-// predate it.
-func (p *pusher) confirmDeleted(ctx context.Context, diff *client.DiffResponse, hashes map[string]string) []string {
+// predate it. contents holds the files whose text this push can send.
+func (p *pusher) confirmDeleted(ctx context.Context, diff *client.DiffResponse, contents map[string]string) []string {
 	if len(diff.Deleted) == 0 {
 		return nil
 	}
@@ -44,11 +46,11 @@ func (p *pusher) confirmDeleted(ctx context.Context, diff *client.DiffResponse, 
 	}
 	// An excluded path is on disk here, but the index may mean its namesake in a
 	// parent, so it goes through the same check.
-	gone, ambiguous := p.splitAmbiguousRoot(ctx, view, append(gone, excluded...), hashes)
+	gone, ambiguous := p.splitAmbiguousRoot(ctx, view, append(gone, excluded...), p.searchable(diff.Stale, contents))
 
 	p.notice("Kept %d indexed files that are still on disk but not part of this push", present)
 	p.notice("Kept %d indexed files whose absence could not be confirmed", unknown)
-	p.notice("Kept %d indexed files this folder does not have but a parent folder does. "+
+	p.notice("Kept %d indexed files this folder does not have but a parent folder has or may have. "+
 		"If the project was indexed from the parent, push from there; if it is only this folder, "+
 		"delete the project on the server (admin UI or API) and push again", ambiguous)
 	return gone
@@ -79,11 +81,11 @@ func (p *pusher) rootStillThere(view *diskView) bool {
 // splitAmbiguousRoot holds back deletions when the index may be relative to a
 // parent of the pushed folder (a subfolder pushed under the whole project's
 // --name). The root of a git repository is never ambiguous. Otherwise a missing
-// path that a parent has is kept, with one exception: when it leads back into
-// the pushed folder, to a file this push already covers, nothing is lost by
-// deleting it. That exception does not hold once another indexed path points to
-// the same parent.
-func (p *pusher) splitAmbiguousRoot(ctx context.Context, view *diskView, missing []string, hashes map[string]string) (gone, ambiguous []string) {
+// path that a parent has, or that cannot be checked there, is kept, unless it
+// leads back into the pushed folder: to a file a rule excludes, or to one that
+// stays searchable under its new path. The latter does not hold once another
+// indexed path points to the same parent.
+func (p *pusher) splitAmbiguousRoot(ctx context.Context, view *diskView, missing []string, searchable map[string]bool) (gone, ambiguous []string) {
 	parents := p.possibleRoots(ctx)
 	kept := make(map[string]string, len(missing)) // path -> where a parent has it
 	for _, parent := range parents {
@@ -94,26 +96,33 @@ func (p *pusher) splitAmbiguousRoot(ctx context.Context, view *diskView, missing
 		var covered []string
 		confirmed := false
 		for _, path := range missing {
-			if view.file(parent, path) != statePresent {
+			state := view.file(parent, path)
+			if state == stateGone {
 				continue
 			}
 			inner, inside := strings.CutPrefix(filepath.ToSlash(path), filepath.ToSlash(prefix)+"/")
-			if inside && p.covers(inner, hashes) {
+			if inside && p.scan.Excludes(inner) {
+				continue
+			}
+			if inside && searchable[inner] {
 				covered = append(covered, path)
 				continue
 			}
 			confirmed = confirmed || !inside
-			kept[path] = filepath.Join(parent, path)
+			kept[path] = "found at " + filepath.Join(parent, path)
+			if state == stateUnknown {
+				kept[path] = "could not check " + filepath.Join(parent, path)
+			}
 		}
 		if confirmed {
 			for _, path := range covered {
-				kept[path] = filepath.Join(parent, path)
+				kept[path] = "found at " + filepath.Join(parent, path)
 			}
 		}
 	}
 	for _, path := range missing {
 		if where, ok := kept[path]; ok {
-			ambiguous = append(ambiguous, path+" (found at "+where+")")
+			ambiguous = append(ambiguous, path+" ("+where+")")
 		} else {
 			gone = append(gone, path)
 		}
@@ -121,11 +130,19 @@ func (p *pusher) splitAmbiguousRoot(ctx context.Context, view *diskView, missing
 	return gone, ambiguous
 }
 
-// covers reports whether this push already decided about the slash path rel: it
-// is in the inventory or a rule excludes it.
-func (p *pusher) covers(rel string, hashes map[string]string) bool {
-	_, pushed := hashes[filepath.FromSlash(rel)]
-	return pushed || p.scan.Excludes(rel)
+// searchable returns the slash paths whose current content the index has or gets
+// from this push. A file that is only in the inventory (binary, so its content is
+// dropped) is not one of them.
+func (p *pusher) searchable(stale []string, contents map[string]string) map[string]bool {
+	out := make(map[string]bool, len(p.projectFiles))
+	for _, rel := range p.projectFiles {
+		out[filepath.ToSlash(rel)] = true
+	}
+	for _, rel := range stale {
+		_, sent := contents[rel]
+		out[filepath.ToSlash(rel)] = sent
+	}
+	return out
 }
 
 // possibleRoots lists the parents the project may have been indexed from: none
@@ -146,13 +163,54 @@ func (p *pusher) possibleRoots(ctx context.Context) []string {
 	return roots
 }
 
-// deletionFailure turns deletions the server reported as failed into an error,
-// so the command does not end as a success.
-func deletionFailure(requested, deleted, serverErrors int) error {
+// errNotDeleted marks removals the server reported as failed.
+var errNotDeleted = errors.New("the server failed to delete")
+
+// deletionFailure turns removals the server reported as failed into an error, so
+// the command does not end as a success. Sending a file without content also
+// asks for a removal; send keeps those in requests of their own.
+func deletionFailure(batch []client.BatchFile, deletions []string, indexed, deleted, serverErrors int) error {
+	requested := len(deletions)
+	if len(batch) > 0 && isBlank(batch[0]) {
+		requested, deleted = len(batch), indexed
+	}
 	if serverErrors == 0 || deleted >= requested {
 		return nil
 	}
-	return fmt.Errorf("the server failed to delete %d of %d files from the index; run push again", requested-deleted, requested)
+	return fmt.Errorf("%w %d of %d files from the index; run push again", errNotDeleted, requested-deleted, requested)
+}
+
+// isBlank reports whether the server removes the file instead of indexing it.
+func isBlank(f client.BatchFile) bool {
+	return len(f.Chunks) == 0 && strings.TrimSpace(f.Content) == ""
+}
+
+// send pushes the batch and the deletions. Files without content go in a request
+// of their own: the server only counts errors, and a failed removal must not be
+// mistaken for a file it could not index.
+func (p *pusher) send(ctx context.Context, batch []client.BatchFile, deletions []string) error {
+	push := p.pushAsync
+	if p.sync {
+		push = p.pushSync
+	}
+	var filled, blank []client.BatchFile
+	for _, f := range batch {
+		if isBlank(f) {
+			blank = append(blank, f)
+		} else {
+			filled = append(filled, f)
+		}
+	}
+	// Emptied files go first: the last request sets the project's status, which is
+	// where indexing errors show.
+	var err error
+	if len(blank) > 0 {
+		err = push(ctx, blank, nil, time.Now())
+	}
+	if len(filled) == 0 && len(deletions) == 0 || err != nil && !errors.Is(err, errNotDeleted) {
+		return err
+	}
+	return errors.Join(err, push(ctx, filled, deletions, time.Now()))
 }
 
 // reportUnread tells the user which files could not be read; their indexed

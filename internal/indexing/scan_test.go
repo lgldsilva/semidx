@@ -3,6 +3,7 @@ package indexing
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -203,4 +204,83 @@ func TestIndexKeepsFilesDroppedByPartialIgnoreRules(t *testing.T) {
 		}
 		check(t, worktreePaths(t, st, pid))
 	})
+}
+
+// TestScanAppliesRulesAroundSubmodules: only registered submodules decide about
+// their own files, at any depth; a loose clone obeys the repository it sits in.
+func TestScanAppliesRulesAroundSubmodules(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	git := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{
+			"-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "protocol.file.allow=always"}, args...)...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	base := t.TempDir()
+	repo := func(name, ignore, submodule string) string {
+		dir := filepath.Join(base, name)
+		write(t, filepath.Join(dir, name+".md"), name)
+		write(t, filepath.Join(dir, ".gitignore"), ignore)
+		git(dir, "init", "-q")
+		if submodule != "" {
+			git(dir, "submodule", "add", "-q", filepath.Join(base, submodule), "deps/"+submodule)
+		}
+		git(dir, "add", ".")
+		git(dir, "commit", "-qm", "init")
+		return dir
+	}
+	repo("inner", "i.md\n", "")
+	repo("lib", "l.md\n", "inner")
+	root := repo("app", "o.md\nscratch/\n", "lib")
+	git(root, "submodule", "update", "-q", "--init", "--recursive")
+	for _, dir := range []string{".", "deps/lib", "deps/lib/deps/inner", "loose", "scratch"} {
+		for _, name := range []string{"o.md", "l.md", "i.md"} {
+			write(t, filepath.Join(root, dir, name), name)
+		}
+	}
+	for _, clone := range []string{"loose", "scratch"} {
+		git(filepath.Join(root, clone), "init", "-q")
+	}
+	got, scan, ok := projectInventory(root)
+	if !ok || scan.IgnoreErr != nil {
+		t.Fatalf("scan = %+v", scan)
+	}
+	slices.Sort(got)
+	want := []string{
+		"app.md", "deps/lib/deps/inner/inner.md", "deps/lib/deps/inner/l.md", "deps/lib/deps/inner/o.md",
+		"deps/lib/i.md", "deps/lib/lib.md", "deps/lib/o.md", "i.md", "l.md", "loose/i.md", "loose/l.md",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("inventory = %v\nwant %v", got, want)
+	}
+}
+
+// TestScanKeepsDirWhoseExclusionIsUnproven is a regression test: with both a
+// nested .gitignore and a directory it re-includes unreadable, git answered that
+// the directory is ignored and the local index pruned what it held.
+func TestScanKeepsDirWhoseExclusionIsUnproven(t *testing.T) {
+	root := t.TempDir()
+	newGitRepo(t, root)
+	write(t, filepath.Join(root, ".gitignore"), "deep/\n")
+	write(t, filepath.Join(root, "sub", ".gitignore"), "!deep/\n")
+	write(t, filepath.Join(root, "a.md"), "a")
+	write(t, filepath.Join(root, "sub", "deep", "b.md"), "b")
+	st, pid := docsTestStore(t)
+	docsIndex(t, st, pid, root)
+	rules := filepath.Join(root, "sub", ".gitignore")
+	if err := os.Chmod(rules, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(rules, 0o644) })
+	denyDir(t, filepath.Join(root, "sub", "deep"))
+	docsIndex(t, st, pid, root)
+	if got := storedHashes(t, st, pid); len(got) != 2 {
+		t.Errorf("stored = %v, want sub/deep/b.md kept", got)
+	}
 }

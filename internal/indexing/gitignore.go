@@ -28,14 +28,65 @@ func gitIgnoredPaths(projectPath string, relPaths []string) (map[string]bool, er
 	for i, rel := range relPaths {
 		paths[i] = filepath.ToSlash(rel)
 	}
-	ignored, err := checkIgnore(projectPath, paths)
-	if errors.Is(err, errInSubmodule) {
-		return checkIgnorePerRepo(projectPath, paths)
-	}
+	ignored, err := ignoredIn(projectPath, paths)
 	if err != nil && !insideGitRepo(projectPath) {
 		return nil, nil
 	}
 	return ignored, err
+}
+
+// ignoredIn is checkIgnore for a tree that may hold submodules: git refuses to
+// judge their files from outside, so each one decides about its own.
+func ignoredIn(dir string, paths []string) (map[string]bool, error) {
+	ignored, err := checkIgnore(dir, paths)
+	if !errors.Is(err, errInSubmodule) {
+		return ignored, err
+	}
+	links, linksErr := submodules(dir)
+	if linksErr != nil {
+		return nil, linksErr
+	}
+	byRepo := map[string][]string{}
+	for _, p := range paths {
+		repo := "."
+		for parent := path.Dir(p); parent != "."; parent = path.Dir(parent) {
+			if links[parent] {
+				repo = parent
+				break
+			}
+		}
+		byRepo[repo] = append(byRepo[repo], strings.TrimPrefix(p, repo+"/"))
+	}
+	if len(byRepo["."]) == len(paths) {
+		return nil, err // git refused for a submodule it does not list: no progress
+	}
+	ignored = make(map[string]bool)
+	var errs error
+	for repo, files := range byRepo {
+		found, err := ignoredIn(filepath.Join(dir, filepath.FromSlash(repo)), files)
+		errs = errors.Join(errs, err)
+		for rel := range found {
+			ignored[path.Join(repo, rel)] = true
+		}
+	}
+	return ignored, errs
+}
+
+// submodules returns the paths under dir that its repository registers as
+// submodules (gitlinks). A clone that merely sits in the tree is not one: the
+// outer repository's rules apply to it.
+func submodules(dir string) (map[string]bool, error) {
+	out, _, err := gitexec.RunStdin(context.Background(), dir, "", "ls-files", "--stage", "-z")
+	if err != nil {
+		return nil, err
+	}
+	links := map[string]bool{}
+	for _, entry := range strings.Split(out, "\x00") {
+		if meta, p, ok := strings.Cut(entry, "\t"); ok && strings.HasPrefix(meta, "160000 ") {
+			links[p] = true
+		}
+	}
+	return links, nil
 }
 
 // checkIgnore asks git, run in dir, which of the slash paths it ignores.
@@ -59,42 +110,6 @@ func checkIgnore(dir string, paths []string) (map[string]bool, error) {
 		}
 	}
 	return ignored, err
-}
-
-// checkIgnorePerRepo asks each nested repository (submodule) about its own
-// files, since the outer one refuses to.
-func checkIgnorePerRepo(projectPath string, paths []string) (map[string]bool, error) {
-	owners := map[string]string{".": "."} // directory -> nested repository root
-	var ownerOf func(dir string) string
-	ownerOf = func(dir string) string {
-		owner, ok := owners[dir]
-		if !ok {
-			owner = dir
-			if _, err := os.Lstat(filepath.Join(projectPath, filepath.FromSlash(dir), ".git")); err != nil {
-				owner = ownerOf(path.Dir(dir))
-			}
-			owners[dir] = owner
-		}
-		return owner
-	}
-	byRepo := map[string][]string{}
-	for _, p := range paths {
-		repo := ownerOf(path.Dir(p))
-		byRepo[repo] = append(byRepo[repo], strings.TrimPrefix(p, repo+"/"))
-	}
-	ignored := make(map[string]bool)
-	var errs error
-	for repo, files := range byRepo {
-		found, err := checkIgnore(filepath.Join(projectPath, filepath.FromSlash(repo)), files)
-		errs = errors.Join(errs, err)
-		for rel := range found {
-			if repo != "." {
-				rel = repo + "/" + rel
-			}
-			ignored[rel] = true
-		}
-	}
-	return ignored, errs
 }
 
 // insideGitRepo looks for a .git entry in dir and its parents without git's

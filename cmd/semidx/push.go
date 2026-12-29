@@ -273,7 +273,7 @@ func (p *pusher) raw(ctx context.Context, files []string) error {
 	if err != nil {
 		return fmt.Errorf("diff files: %w", err)
 	}
-	diff.Deleted = p.confirmDeleted(ctx, diff, hashes)
+	diff.Deleted = p.confirmDeleted(ctx, diff, contents)
 	if p.verbose {
 		fmt.Printf("  stale: %d, deleted: %d\n", len(diff.Stale), len(diff.Deleted))
 	}
@@ -289,11 +289,7 @@ func (p *pusher) raw(ctx context.Context, files []string) error {
 	}
 
 	// 4. Push — async (default) or sync.
-	start := time.Now()
-	if p.sync {
-		return p.pushSync(ctx, batch, diff.Deleted, start)
-	}
-	return p.pushAsync(ctx, batch, diff.Deleted, start)
+	return p.send(ctx, batch, diff.Deleted)
 }
 
 // pushSync sends files in one synchronous call (the old behaviour). If batchSize
@@ -315,7 +311,7 @@ func (p *pusher) pushSyncSingle(ctx context.Context, batch []client.BatchFile, d
 	fmt.Printf(doneFmt,
 		time.Since(start).Round(time.Millisecond),
 		resp.Indexed, resp.Chunks, resp.Deleted, resp.Errors)
-	return deletionFailure(len(deletions), resp.Deleted, resp.Errors)
+	return deletionFailure(batch, deletions, resp.Indexed, resp.Deleted, resp.Errors)
 }
 
 // pushSyncBatched splits the batch into multiple synchronous calls. Deletions
@@ -344,7 +340,7 @@ func (p *pusher) pushSyncBatched(ctx context.Context, batch []client.BatchFile, 
 	fmt.Printf(doneFmt,
 		time.Since(start).Round(time.Millisecond),
 		totalIndexed, totalChunks, totalDeleted, totalErrors)
-	return deletionFailure(len(deletions), totalDeleted, totalErrors)
+	return deletionFailure(batch, deletions, totalIndexed, totalDeleted, totalErrors)
 }
 
 // pushAsync sends files using the async batch path. By default it sends one
@@ -382,7 +378,7 @@ func (p *pusher) pushAsyncSingle(ctx context.Context, batch []client.BatchFile, 
 	fmt.Printf(doneFmt,
 		time.Since(start).Round(time.Millisecond),
 		job.FilesIndexed, job.ChunksCreated, job.DeletedFiles, job.ErrorCount)
-	return deletionFailure(len(deletions), job.DeletedFiles, job.ErrorCount)
+	return deletionFailure(batch, deletions, job.FilesIndexed, job.DeletedFiles, job.ErrorCount)
 }
 
 // pushAsyncBatched splits the batch into multiple async calls. Each batch is a
@@ -431,7 +427,7 @@ func (p *pusher) pushAsyncBatched(ctx context.Context, batch []client.BatchFile,
 	fmt.Printf(doneFmt,
 		time.Since(start).Round(time.Millisecond),
 		totalIndexed, totalChunks, totalDeleted, totalErrors)
-	return deletionFailure(len(deletions), totalDeleted, totalErrors)
+	return deletionFailure(batch, deletions, totalIndexed, totalDeleted, totalErrors)
 }
 
 // waitForJobWithProgress polls a project-scoped job and prints progress updates
@@ -631,7 +627,12 @@ func (p *pusher) embedded(ctx context.Context, files []string) error {
 	}
 	// Compute the server diff even for local embedding so removed files are
 	// deleted and empty files are represented as explicit updates.
-	hashes, _, skippedBin := p.hashFiles(files)
+	hashes, contents, skippedBin := p.hashFiles(files)
+	for rel := range contents { // the server refuses these when embedded locally
+		if privacy.IsSensitive(rel) {
+			delete(contents, rel)
+		}
+	}
 	p.projectFiles = sortedPaths(hashes)
 	if skippedBin > 0 {
 		fmt.Printf("Skipped %d binary files (JARs, images, etc.)\n", skippedBin)
@@ -640,7 +641,7 @@ func (p *pusher) embedded(ctx context.Context, files []string) error {
 	if err != nil {
 		return fmt.Errorf("diff files: %w", err)
 	}
-	diff.Deleted = p.confirmDeleted(ctx, diff, hashes)
+	diff.Deleted = p.confirmDeleted(ctx, diff, contents)
 	fmt.Printf("Embedding locally with model %s (workers: %d; stale: %d, deleted: %d)\n", p.model, p.workers, len(diff.Stale), len(diff.Deleted))
 
 	// 2. Read files, chunk, embed concurrently — same pattern as the indexer.
@@ -657,10 +658,7 @@ func (p *pusher) embedded(ctx context.Context, files []string) error {
 	}
 
 	// 3. Push all locally embedded files, together with server-side deletions.
-	if p.sync {
-		return p.pushSync(ctx, batch, diff.Deleted, time.Now())
-	}
-	return p.pushAsync(ctx, batch, diff.Deleted, time.Now())
+	return p.send(ctx, batch, diff.Deleted)
 }
 
 // embedAll runs the concurrent read/chunk/embed pipeline over files and returns
