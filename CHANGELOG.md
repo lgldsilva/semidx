@@ -51,6 +51,15 @@ each GitHub Release.
 
 ### Fixed
 
+- `semidx push` no longer deletes files that still exist from the server's
+  index. Unreadable files, files cut by `--max-files`, files under an
+  inaccessible directory and files relative to a parent of the pushed folder
+  used to be reported as deleted; now only paths confirmed gone from disk are
+  removed and the rest are kept and reported. Files that became ignored (for
+  example added to `.gitignore`) while still on disk are kept too. The fix is in
+  the CLI: update it on every machine that pushes; no server update is needed.
+- Local indexing keeps what is stored under a directory it could not list,
+  instead of pruning it as if it had been removed.
 - `semidx mcp install --apply` writes the temp file next to the target
   config (no more EXDEV when `/tmp` is tmpfs), keeps the existing file mode,
   aborts instead of clobbering an unreadable config, accepts a `null` JSON

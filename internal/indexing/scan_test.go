@@ -1,0 +1,127 @@
+package indexing
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+// denyDir drops every permission on dir until the test ends.
+func denyDir(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	if _, err := os.ReadDir(dir); err == nil {
+		t.Skip("permissions are not enforced here")
+	}
+}
+
+func TestScanProjectReportsUnreadableAndTotal(t *testing.T) {
+	root := t.TempDir()
+	newGitRepo(t, root)
+	write(t, filepath.Join(root, ".gitignore"), "data/\n")
+	for _, rel := range []string{"a.md", "b.md", "locked/c.md", "data/d.md", "vendor/v.md"} {
+		write(t, filepath.Join(root, rel), rel)
+	}
+	for _, dir := range []string{"locked", "data", "vendor"} { // only locked is ours to miss
+		denyDir(t, filepath.Join(root, dir))
+	}
+	res, err := ScanProject(root, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Files) != 1 || res.Total != 2 || !slices.Equal(res.Unreadable, []string{"locked"}) {
+		t.Errorf("ScanProject = %+v, want 1 of 2 files and locked unreadable", res)
+	}
+}
+
+func TestScanProjectMissingRootIsUnreadable(t *testing.T) {
+	res, err := ScanProject(filepath.Join(t.TempDir(), "absent"), 0)
+	if err != nil || !slices.Equal(res.Unreadable, []string{"."}) {
+		t.Errorf("ScanProject = %+v, %v; want the root reported unreadable", res, err)
+	}
+}
+
+func TestUnderAny(t *testing.T) {
+	for _, tc := range []struct {
+		dirs []string
+		rel  string
+		want bool
+	}{
+		{nil, "a", false},
+		{[]string{"."}, "a", true},
+		{[]string{"sub"}, "sub", true},
+		{[]string{"sub"}, "sub/a", true},
+		{[]string{"sub"}, "subway/a", false},
+	} {
+		if got := underAny(tc.dirs, tc.rel); got != tc.want {
+			t.Errorf("underAny(%v, %q) = %v", tc.dirs, tc.rel, got)
+		}
+	}
+}
+
+// TestDocsUnreadableDirKeepsStoredFiles is a regression test: the walk ignored
+// access errors, so the inventory looked complete and everything under an
+// inaccessible directory was pruned.
+func TestDocsUnreadableDirKeepsStoredFiles(t *testing.T) {
+	root := t.TempDir()
+	for _, rel := range []string{"a.md", "gone.md", "sub/c.md"} {
+		write(t, filepath.Join(root, rel), rel)
+	}
+	st, pid := docsTestStore(t)
+	docsIndex(t, st, pid, root)
+	if err := os.Remove(filepath.Join(root, "gone.md")); err != nil {
+		t.Fatal(err)
+	}
+	denyDir(t, filepath.Join(root, "sub"))
+	docsIndex(t, st, pid, root)
+	got := storedHashes(t, st, pid)
+	if _, ok := got["sub/c.md"]; !ok {
+		t.Errorf("sub/c.md pruned although its directory was only inaccessible: %v", got)
+	}
+	if _, ok := got["gone.md"]; ok {
+		t.Errorf("gone.md still indexed: %v", got)
+	}
+}
+
+func TestDocsMissingRootKeepsStoredFiles(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "mount")
+	write(t, filepath.Join(root, "a.md"), "a")
+	st, pid := docsTestStore(t)
+	docsIndex(t, st, pid, root)
+	if err := os.Rename(root, root+".away"); err != nil {
+		t.Fatal(err)
+	}
+	docsIndex(t, st, pid, root)
+	if got := storedHashes(t, st, pid); len(got) != 1 {
+		t.Errorf("stored = %v, want a.md kept while the root is missing", got)
+	}
+}
+
+// TestWorktreeUnreadableDirKeepsManifest is the git counterpart: the replaced
+// worktree manifest dropped the files under the directory and pruned them.
+func TestWorktreeUnreadableDirKeepsManifest(t *testing.T) {
+	ctx := context.Background()
+	st, pid := newWorktreeTestStore(t)
+	root := t.TempDir()
+	for _, rel := range []string{"a.go", "gone.go", "sub/c.go"} {
+		write(t, filepath.Join(root, rel), "package a\n// "+rel+"\n")
+	}
+	if _, err := worktreeIndexer(st, &fakeEmbedder{}).IndexProject(ctx, pid, root, "m", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, "gone.go")); err != nil {
+		t.Fatal(err)
+	}
+	denyDir(t, filepath.Join(root, "sub"))
+	if _, err := worktreeIndexer(st, &fakeEmbedder{}).IndexProject(ctx, pid, root, "m", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := worktreePaths(t, st, pid); !got["a.go"] || !got["sub/c.go"] || got["gone.go"] {
+		t.Errorf("worktree paths = %v, want a.go and sub/c.go only", got)
+	}
+}

@@ -69,6 +69,10 @@ push for individual files when embedding fails.
 
 Requires a logged-in server: "semidx login <url> --token ..."
 
+A file leaves the server index only when it is confirmed gone from disk. Files
+that cannot be read, are cut by --max-files, sit under an inaccessible directory
+or are excluded by an ignore rule keep their indexed version and are reported.
+
 Binary files (JARs, images, compiled objects) are skipped — the push API
 transports content as JSON strings, which cannot represent arbitrary bytes.
 Use "semidx repo add" to index a full git repository server-side instead.`,
@@ -158,13 +162,20 @@ func scanPushFiles(tgt indexTarget, maxFiles int, verbose bool) ([]string, error
 	if verbose {
 		fmt.Printf("Scanning %s ...\n", tgt.indexPath)
 	}
-	files, err := indexing.ScanFiles(tgt.indexPath, maxFiles)
+	scan, err := indexing.ScanProject(tgt.indexPath, maxFiles)
 	if err != nil {
 		return nil, fmt.Errorf("scan files: %w", err)
+	}
+	files := scan.Files
+	if n := len(scan.Unreadable); n > 0 {
+		fmt.Fprintf(os.Stderr, "[warn] Could not list %d directories; what is indexed under them is kept: %s\n", n, strings.Join(scan.Unreadable, ", "))
 	}
 	if len(files) == 0 {
 		fmt.Println("No indexable files found.")
 		return nil, nil
+	}
+	if len(files) < scan.Total {
+		fmt.Printf("Limited to %d of %d files (--max-files); the others keep what is indexed\n", len(files), scan.Total)
 	}
 	fmt.Printf("Found %d files to push\n", len(files))
 	return files, nil
@@ -206,6 +217,7 @@ type pusher struct {
 	batchSize    int
 	sync         bool
 	projectFiles []string
+	unread       map[string]bool // files hashFiles could not read this run
 }
 
 // rel returns path relative to the push target, falling back to the absolute
@@ -238,6 +250,7 @@ func (p *pusher) raw(ctx context.Context, files []string) error {
 	if err != nil {
 		return fmt.Errorf("diff files: %w", err)
 	}
+	diff.Deleted = p.confirmDeleted(diff, hashes)
 	if p.verbose {
 		fmt.Printf("  stale: %d, deleted: %d\n", len(diff.Stale), len(diff.Deleted))
 	}
@@ -495,9 +508,11 @@ func sortedPaths(paths map[string]string) []string {
 // hashFiles hashes every file and, for text files, collects their content.
 // It returns the path→hash and path→content maps plus the count of skipped
 // binary files. Both maps are keyed by the path relative to the push target.
+// Files that exist but cannot be read are recorded in p.unread and reported.
 func (p *pusher) hashFiles(files []string) (hashes, contents map[string]string, skippedBin int) {
 	hashes = make(map[string]string, len(files))
 	contents = make(map[string]string, len(files))
+	p.unread = map[string]bool{}
 	for i, path := range files {
 		if p.verbose && i%100 == 0 {
 			fmt.Printf("  hashing %d/%d ...\n", i+1, len(files))
@@ -507,6 +522,9 @@ func (p *pusher) hashFiles(files []string) (hashes, contents map[string]string, 
 		if rErr != nil {
 			if p.verbose {
 				fmt.Fprintf(os.Stderr, "[warn] %s: %v\n", rel, rErr)
+			}
+			if fileState(p.tgt.indexPath, rel) != stateGone { // else: removed since the scan
+				p.unread[rel] = true
 			}
 			continue
 		}
@@ -520,6 +538,7 @@ func (p *pusher) hashFiles(files []string) (hashes, contents map[string]string, 
 			}
 		}
 	}
+	p.reportUnread()
 	return hashes, contents, skippedBin
 }
 
@@ -598,6 +617,7 @@ func (p *pusher) embedded(ctx context.Context, files []string) error {
 	if err != nil {
 		return fmt.Errorf("diff files: %w", err)
 	}
+	diff.Deleted = p.confirmDeleted(diff, hashes)
 	fmt.Printf("Embedding locally with model %s (workers: %d; stale: %d, deleted: %d)\n", p.model, p.workers, len(diff.Stale), len(diff.Deleted))
 
 	// 2. Read files, chunk, embed concurrently — same pattern as the indexer.
