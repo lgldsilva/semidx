@@ -20,7 +20,7 @@ import (
 // stdout. It rejects unsafe directories (containing "..", starting with "-" or
 // "~") to prevent path-traversal / injection.
 func Run(ctx context.Context, dir string, args ...string) (string, error) {
-	out, err := run(ctx, dir, nil, args...)
+	out, err := run(ctx, dir, nil, nil, args...)
 	if err != nil {
 		return "", err
 	}
@@ -30,12 +30,15 @@ func Run(ctx context.Context, dir string, args ...string) (string, error) {
 // RunStdin executes a git subcommand like Run, feeding input to the process's
 // standard input, for subcommands that read paths from stdin (e.g.
 // "check-ignore -z --stdin"). Unlike Run it returns raw stdout — NUL-separated
-// payloads must not be whitespace-trimmed.
-func RunStdin(ctx context.Context, dir, input string, args ...string) (string, error) {
-	return run(ctx, dir, strings.NewReader(input), args...)
+// payloads must not be whitespace-trimmed — plus what git wrote to stderr, in
+// the C locale: git can succeed while warning that its answer is incomplete.
+func RunStdin(ctx context.Context, dir, input string, args ...string) (stdout, stderr string, err error) {
+	var buf strings.Builder
+	stdout, err = run(ctx, dir, strings.NewReader(input), &buf, args...)
+	return stdout, buf.String(), err
 }
 
-func run(ctx context.Context, dir string, stdin io.Reader, args ...string) (string, error) {
+func run(ctx context.Context, dir string, stdin io.Reader, stderr *strings.Builder, args ...string) (string, error) {
 	if strings.Contains(dir, "..") || strings.HasPrefix(dir, "-") || strings.HasPrefix(dir, "~") {
 		return "", fmt.Errorf("unsafe git directory: %q", dir)
 	}
@@ -48,6 +51,10 @@ func run(ctx context.Context, dir string, stdin io.Reader, args ...string) (stri
 	// os.DevNull is "/dev/null" on Unix and "NUL" on Windows, so hermetic config
 	// works cross-platform.
 	cmd.Env = append(gitenv.Clean(cmd.Environ()), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull)
+	if stderr != nil { // else Output keeps it in the ExitError
+		cmd.Stderr = stderr
+		cmd.Env = append(cmd.Env, "LC_ALL=C")
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err

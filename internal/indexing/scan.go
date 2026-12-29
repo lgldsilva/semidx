@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/lgldsilva/semidx/internal/chunker"
@@ -14,6 +15,24 @@ type ScanResult struct {
 	Files      []string // eligible files, capped at maxFiles
 	Total      int      // eligible files before the cap
 	Unreadable []string // project-relative slash paths ("." = the root) the walk could not list
+
+	// GitIgnored holds the slash paths this scan dropped because git ignores
+	// them. It is nil when IgnoreErr is set: the rules were not fully applied, so
+	// nothing is proven ignored.
+	GitIgnored map[string]bool
+	IgnoreErr  error
+}
+
+// Excludes reports whether an exclusion rule, and not a failure or the file cap,
+// kept the slash path rel out of the scan: an ignored directory name, a file
+// type that is not indexed, or a git ignore rule.
+func (r ScanResult) Excludes(rel string) bool {
+	if r.GitIgnored[rel] {
+		return true
+	}
+	parts := strings.Split(rel, "/")
+	return slices.ContainsFunc(parts[:len(parts)-1], chunker.IsIgnoredDir) ||
+		!Eligible(filepath.FromSlash(rel))
 }
 
 // ScanFiles returns the files of ScanProject, for callers that do not need to
@@ -56,11 +75,17 @@ func ScanProject(projectPath string, maxFiles int) (ScanResult, error) {
 	if err != nil {
 		return ScanResult{}, err
 	}
-	files = dropIgnored(files, gitIgnoredPaths(projectPath, rels), rels)
+	ignored, ignoreErr := gitIgnoredPaths(projectPath, rels)
+	ignoredDirs, _ := gitIgnoredPaths(projectPath, unreadable)
+	files = dropIgnored(files, ignored, rels)
 	res := ScanResult{
 		Files:      files,
 		Total:      len(files),
-		Unreadable: dropIgnored(unreadable, gitIgnoredPaths(projectPath, unreadable), unreadable),
+		Unreadable: dropIgnored(unreadable, ignoredDirs, unreadable),
+		IgnoreErr:  ignoreErr,
+	}
+	if ignoreErr == nil {
+		res.GitIgnored = ignored
 	}
 	if maxFiles > 0 && len(files) > maxFiles {
 		res.Files = files[:maxFiles]

@@ -59,17 +59,28 @@ func indexedState(root, path string) diskState {
 	return state
 }
 
+// excludedByRule reports whether the scan left an indexed path (or the archive
+// holding it) out because of an exclusion rule.
+func (p *pusher) excludedByRule(path string) bool {
+	rel := filepath.ToSlash(path)
+	if fileState(p.tgt.indexPath, rel) != statePresent {
+		rel, _, _ = strings.Cut(rel, "!")
+	}
+	return p.scan.Excludes(rel)
+}
+
 // confirmDeleted narrows the server's "deleted" list to paths proven gone from
-// disk and reports the ones it keeps. The server lists everything absent from
+// disk or proven excluded by a scan rule (a newly ignored file must leave the
+// index), and reports the ones it keeps. The server lists everything absent from
 // the inventory it received, but a path can be absent because it was unreadable,
-// cut by --max-files, under an inaccessible directory, excluded by an ignore
-// rule, or relative to another root. The check is done here so it also protects
-// indexes on servers that predate it.
+// cut by --max-files, under an inaccessible directory or relative to another
+// root. The check is done here so it also protects indexes on servers that
+// predate it.
 func (p *pusher) confirmDeleted(diff *client.DiffResponse, hashes map[string]string) []string {
 	if len(diff.Deleted) == 0 {
 		return nil
 	}
-	var gone, present, unknown, elsewhere []string
+	var gone, excluded, present, unknown, elsewhere []string
 	renamed := p.caseRenames(diff.Deleted, hashes)
 	for _, path := range diff.Deleted {
 		switch state := indexedState(p.tgt.indexPath, path); {
@@ -77,6 +88,8 @@ func (p *pusher) confirmDeleted(diff *client.DiffResponse, hashes map[string]str
 			gone = append(gone, path)
 		case state == stateUnknown:
 			unknown = append(unknown, path)
+		case p.excludedByRule(path):
+			excluded = append(excluded, path)
 		case !p.unread[path]: // unread files were already reported
 			present = append(present, path)
 		}
@@ -84,9 +97,11 @@ func (p *pusher) confirmDeleted(diff *client.DiffResponse, hashes map[string]str
 	if len(gone) > 0 && !p.rootStillThere() {
 		unknown, gone = append(unknown, gone...), nil
 	}
-	gone, elsewhere = p.splitOtherRoots(gone, len(diff.Stale) >= len(hashes))
+	// An excluded path is on disk here, but the index may mean its namesake in a
+	// parent, so it goes through the same check.
+	gone, elsewhere = p.splitOtherRoots(append(gone, excluded...), len(diff.Stale) >= len(hashes))
 
-	p.notice("Kept %d indexed files that are still on disk but not part of this push (--max-files or ignore rules)", present)
+	p.notice("Kept %d indexed files that are still on disk but not part of this push", present)
 	p.notice("Kept %d indexed files whose absence could not be confirmed", unknown)
 	p.notice("Kept %d indexed files that exist under a parent directory (the project was indexed from there)", elsewhere)
 	return gone
@@ -125,8 +140,8 @@ func (p *pusher) caseRenames(deleted []string, hashes map[string]string) map[str
 	return renamed
 }
 
-// splitOtherRoots separates paths that are missing under the pushed directory
-// but exist under one of its parents, when the project was evidently indexed
+// splitOtherRoots separates paths that are missing from the pushed directory's
+// scan but exist under one of its parents, when the project was evidently indexed
 // from that parent (pushing a subfolder under the whole project's --name).
 func (p *pusher) splitOtherRoots(missing []string, nothingUnchanged bool) (gone, elsewhere []string) {
 	roots := p.parentIndexRoots(missing, nothingUnchanged)

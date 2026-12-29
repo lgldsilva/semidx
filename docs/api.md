@@ -358,8 +358,8 @@ the client's files are stale (new/changed) or deleted:
 ```
 
 `deleted` means "indexed, but not in the inventory you sent" — the server cannot
-see your disk. Confirm that a path is really gone before copying it to the
-batch's `delete` list: a file that could not be read or a truncated scan looks
+see your disk. Confirm that a path is really gone, or that you exclude it on
+purpose, before copying it to the batch's `delete` list: a file that could not be read or a truncated scan looks
 exactly the same. `semidx push` does that check itself, whatever the server
 version.
 

@@ -69,9 +69,10 @@ push for individual files when embedding fails.
 
 Requires a logged-in server: "semidx login <url> --token ..."
 
-A file leaves the server index only when it is confirmed gone from disk. Files
-that cannot be read, are cut by --max-files, sit under an inaccessible directory
-or are excluded by an ignore rule keep their indexed version and are reported.
+A file leaves the server index only when it is confirmed gone from disk or when
+an ignore rule (such as .gitignore) now excludes it. Files that cannot be read,
+are cut by --max-files or sit under an inaccessible directory keep their indexed
+version and are reported.
 
 Binary files (JARs, images, compiled objects) are skipped — the push API
 transports content as JSON strings, which cannot represent arbitrary bytes.
@@ -116,10 +117,11 @@ func runPush(cmd *cobra.Command, d *deps, o *pushOptions) error {
 		projectName = tgt.name
 	}
 
-	files, err := scanPushFiles(tgt, o.maxFiles, o.verbose)
+	scan, err := scanPushFiles(tgt, o.maxFiles, o.verbose)
 	if err != nil {
 		return err
 	}
+	files := scan.Files
 	if len(files) == 0 {
 		return nil // scanPushFiles already reported "no files"
 	}
@@ -132,7 +134,7 @@ func runPush(cmd *cobra.Command, d *deps, o *pushOptions) error {
 	if workers < 1 {
 		workers = defaultPushWorkers
 	}
-	p := &pusher{d: d, cli: cli, tgt: tgt, projectName: projectName, model: o.model, verbose: o.verbose, workers: workers, batchSize: o.batchSize, sync: o.sync}
+	p := &pusher{d: d, cli: cli, tgt: tgt, projectName: projectName, model: o.model, verbose: o.verbose, workers: workers, batchSize: o.batchSize, sync: o.sync, scan: scan}
 	if o.embedLocally {
 		return p.embedded(ctx, files)
 	}
@@ -158,27 +160,30 @@ func validatePushPreconditions(d *deps, o *pushOptions) error {
 
 // scanPushFiles scans the target for indexable files. It prints progress and a
 // summary; an empty result (with nil error) means there is nothing to push.
-func scanPushFiles(tgt indexTarget, maxFiles int, verbose bool) ([]string, error) {
+func scanPushFiles(tgt indexTarget, maxFiles int, verbose bool) (indexing.ScanResult, error) {
 	if verbose {
 		fmt.Printf("Scanning %s ...\n", tgt.indexPath)
 	}
 	scan, err := indexing.ScanProject(tgt.indexPath, maxFiles)
 	if err != nil {
-		return nil, fmt.Errorf("scan files: %w", err)
+		return scan, fmt.Errorf("scan files: %w", err)
 	}
 	files := scan.Files
 	if n := len(scan.Unreadable); n > 0 {
 		fmt.Fprintf(os.Stderr, "[warn] Could not list %d directories; what is indexed under them is kept: %s\n", n, strings.Join(scan.Unreadable, ", "))
 	}
+	if scan.IgnoreErr != nil {
+		fmt.Fprintf(os.Stderr, "[warn] Could not fully check git ignore rules; nothing leaves the index because of them: %v\n", scan.IgnoreErr)
+	}
 	if len(files) == 0 {
 		fmt.Println("No indexable files found.")
-		return nil, nil
+		return scan, nil
 	}
 	if len(files) < scan.Total {
 		fmt.Printf("Limited to %d of %d files (--max-files); the others keep what is indexed\n", len(files), scan.Total)
 	}
 	fmt.Printf("Found %d files to push\n", len(files))
-	return files, nil
+	return scan, nil
 }
 
 // ensureServerProject creates the project on the server, tolerating an existing
@@ -217,7 +222,8 @@ type pusher struct {
 	batchSize    int
 	sync         bool
 	projectFiles []string
-	unread       map[string]bool // files hashFiles could not read this run
+	unread       map[string]bool     // files hashFiles could not read this run
+	scan         indexing.ScanResult // what the walk found, excluded and could not see
 }
 
 // rel returns path relative to the push target, falling back to the absolute

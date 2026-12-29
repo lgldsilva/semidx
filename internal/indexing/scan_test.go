@@ -125,3 +125,23 @@ func TestWorktreeUnreadableDirKeepsManifest(t *testing.T) {
 		t.Errorf("worktree paths = %v, want a.go and sub/c.go only", got)
 	}
 }
+
+func TestGitIgnoredPathsFailureIsNotProof(t *testing.T) {
+	root := t.TempDir()
+	if got, err := gitIgnoredPaths(root, []string{"a.md"}); err != nil || len(got) != 0 {
+		t.Errorf("outside a repository = %v, %v; want no rules and no error", got, err)
+	}
+	newGitRepo(t, root)
+	if got, err := gitIgnoredPaths(root, []string{"a.md"}); err != nil || len(got) != 0 {
+		t.Errorf("nothing ignored = %v, %v; want no error", got, err)
+	}
+	write(t, filepath.Join(root, "a.md"), "a")
+	write(t, filepath.Join(root, ".gitignore"), "a.md\n")
+	if res, err := ScanProject(root, 0); err != nil || res.IgnoreErr != nil || !res.Excludes("a.md") {
+		t.Errorf("ScanProject = %+v, %v; want a.md proven ignored", res, err)
+	}
+	write(t, filepath.Join(root, ".git", "config"), "broken [\n")
+	if res, err := ScanProject(root, 0); err != nil || res.IgnoreErr == nil || res.Excludes("a.md") {
+		t.Errorf("ScanProject = %+v, %v; want the failure reported and a.md not excluded", res, err)
+	}
+}

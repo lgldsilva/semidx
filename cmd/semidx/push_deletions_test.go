@@ -147,6 +147,13 @@ func writeTree(t *testing.T, root string, files ...string) {
 	}
 }
 
+func writeRaw(t *testing.T, content, root, rel string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(rel)), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func mustRemove(t *testing.T, elem ...string) {
 	t.Helper()
 	if err := os.RemoveAll(filepath.Join(elem...)); err != nil {
@@ -239,19 +246,100 @@ func TestPushDeletesRemovedAndReplacedDirectories(t *testing.T) {
 	s.want(t, "a.md", "swap.md", "file.md/z.md")
 }
 
-func TestPushKeepsFilesNowIgnored(t *testing.T) {
+// TestPushDropsWhatAnIgnoreRuleExcludes: a file that a rule now excludes leaves
+// the index although it is still on disk (it may be a secret), but only when the
+// rules were fully applied. The other files must survive whatever hides them.
+func TestPushDropsWhatAnIgnoreRuleExcludes(t *testing.T) {
+	t.Parallel()
+	all := []string{"a.md", "b.md", "notes.md", "sub/c.md", "sub/deep/d.md"}
+	kept := []string{"a.md", "b.md", "sub/c.md", "sub/deep/d.md"}
+	ignore := func(rel, content string) func(*testing.T, string) {
+		return func(t *testing.T, root string) { writeRaw(t, content, root, rel) }
+	}
+	cases := map[string]struct {
+		change func(t *testing.T, root string)
+		args   []string
+		want   []string
+	}{
+		"gitignore":        {change: ignore(".gitignore", "notes.md\n"), want: kept},
+		"info exclude":     {change: ignore(".git/info/exclude", "notes.md\n"), want: kept},
+		"nested gitignore": {change: ignore("sub/.gitignore", "deep/\n"), want: []string{"a.md", "b.md", "notes.md", "sub/c.md"}},
+		"with max files":   {change: ignore(".gitignore", "notes.md\n"), args: []string{"--max-files", "1"}, want: kept},
+		"with unreadable file and directory": {change: func(t *testing.T, root string) {
+			writeRaw(t, "notes.md\n", root, ".gitignore")
+			deny(t, root, "b.md")
+			deny(t, root, "sub")
+		}, want: kept},
+		"unreadable nested gitignore": {change: func(t *testing.T, root string) {
+			writeRaw(t, "notes.md\n", root, ".gitignore")
+			writeRaw(t, "x\n", root, "sub/.gitignore")
+			deny(t, root, "sub/.gitignore")
+		}, want: all},
+		"unreadable gitignore": {change: func(t *testing.T, root string) {
+			writeRaw(t, "notes.md\n", root, ".gitignore")
+			deny(t, root, ".gitignore")
+		}, want: all},
+		"broken repository": {change: func(t *testing.T, root string) {
+			writeRaw(t, "notes.md\n", root, ".gitignore")
+			writeRaw(t, "not a config [\n", root, ".git/config")
+		}, want: all},
+	}
+	for name, tc := range cases {
+		for mode, modeArgs := range pushModes {
+			t.Run(name+"/"+mode, func(t *testing.T) {
+				t.Parallel()
+				s, root := newPushServer(t), t.TempDir()
+				gitInit(t, root)
+				writeTree(t, root, all...)
+				s.push(t, root, "--docs")
+				s.want(t, all...)
+				tc.change(t, root)
+				s.push(t, root, slices.Concat([]string{"--docs"}, modeArgs, tc.args)...)
+				s.want(t, tc.want...)
+			})
+		}
+	}
+}
+
+// Rules by directory name and file type exclude indexed files the same way.
+func TestPushDropsFilesExcludedByName(t *testing.T) {
+	t.Parallel()
+	for mode, args := range pushModes {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			s, root := newPushServer(t), t.TempDir()
+			writeTree(t, root, "a.md", "vendor/v.md", "sub/dist/d.md", "logo.png")
+			s.index = map[string]string{"vendor/v.md": "h", "sub/dist/d.md": "h", "logo.png": "h"}
+			s.push(t, root, args...)
+			s.want(t, "a.md")
+		})
+	}
+}
+
+// Content never excludes a file: one that became binary or grew past the size
+// cap is in the inventory, so it is not a deletion candidate.
+func TestPushKeepsFilesNowBinaryOrLarge(t *testing.T) {
+	t.Parallel()
+	s, root := newPushServer(t), t.TempDir()
+	writeTree(t, root, "a.md", "bin.md", "big.md")
+	s.push(t, root)
+	writeRaw(t, "\x00\x01", root, "bin.md")
+	writeRaw(t, strings.Repeat("x", pushMaxFileSize+10), root, "big.md")
+	s.push(t, root)
+	s.want(t, "a.md", "bin.md", "big.md")
+}
+
+// The subfolder's own rule says nothing about the parent's file of that name.
+func TestPushSubfolderIgnoreKeepsParentNamesake(t *testing.T) {
 	t.Parallel()
 	s, root := newPushServer(t), t.TempDir()
 	gitInit(t, root)
-	writeTree(t, root, "a.md", "notes.md")
-	s.push(t, root)
-	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte("notes.md\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s.push(t, root)
-	if got := s.paths(); !slices.Contains(got, "notes.md") {
-		t.Errorf("indexed paths = %v, want notes.md kept: it is still on disk", got)
-	}
+	writeTree(t, root, "notes.md", "sub/c.md")
+	s.push(t, root, "--docs")
+	writeTree(t, root, "sub/notes.md")
+	writeRaw(t, "notes.md\n", root, "sub/.gitignore")
+	s.push(t, filepath.Join(root, "sub"), "--docs")
+	s.want(t, "notes.md", "sub/c.md", "c.md")
 }
 
 // Pushing a subfolder under the whole project's name lists every path of the
@@ -336,8 +424,11 @@ func TestCaseRenames(t *testing.T) {
 // Not parallel: it swaps os.Stderr.
 func TestPushReportsWhatItKeeps(t *testing.T) {
 	s, root := newPushServer(t), t.TempDir()
+	gitInit(t, root)
 	writeTree(t, root, "a.md", "b.md", "sub/c.md", "z.md")
 	s.push(t, root)
+	writeRaw(t, "x\n", root, ".gitignore")
+	deny(t, root, ".gitignore")
 	deny(t, root, "b.md")
 	deny(t, root, "sub")
 
@@ -354,8 +445,9 @@ func TestPushReportsWhatItKeeps(t *testing.T) {
 	out, _ := io.ReadAll(r)
 	for _, want := range []string{
 		"Could not list 1 directories; what is indexed under them is kept: sub",
+		"Could not fully check git ignore rules; nothing leaves the index because of them: warning: unable to access",
 		"Could not read 1 files; their indexed version is kept: b.md",
-		"--max-files or ignore rules): z.md",
+		"not part of this push: z.md",
 		"absence could not be confirmed: sub/c.md",
 	} {
 		if !strings.Contains(string(out), want) {

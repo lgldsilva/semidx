@@ -2,6 +2,8 @@ package indexing
 
 import (
 	"context"
+	"errors"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -9,24 +11,29 @@ import (
 )
 
 // gitIgnoredPaths returns the set of slash-separated relative paths that git
-// ignores inside the repository containing projectPath — honouring .gitignore
-// files at any level and .git/info/exclude. Any failure yields nil, meaning
-// "keep every scanned path": scanning is unchanged for non-git projects,
-// git-less machines, and repositories where nothing is ignored.
-func gitIgnoredPaths(projectPath string, relPaths []string) map[string]bool {
+// ignores in projectPath (.gitignore files, .git/info/exclude). Outside a git
+// repository no rule applies: nil, nil. An error means the rules could not be
+// fully applied (git failed, or could not read an ignore file); the paths
+// returned with it are git's best answer, not proof.
+func gitIgnoredPaths(projectPath string, relPaths []string) (map[string]bool, error) {
 	if len(relPaths) == 0 {
-		return nil
+		return nil, nil
 	}
 	paths := make([]string, len(relPaths))
 	for i, rel := range relPaths {
 		paths[i] = filepath.ToSlash(rel)
 	}
-	// check-ignore exits 1 when nothing matches — indistinguishable from "no
-	// filtering needed", which is exactly the right fallback.
-	out, err := gitexec.RunStdin(context.Background(), projectPath,
+	out, warnings, err := gitexec.RunStdin(context.Background(), projectPath,
 		strings.Join(paths, "\x00"), "check-ignore", "-z", "--stdin")
-	if err != nil || out == "" {
-		return nil
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 1 { // 1 = nothing is ignored
+		err = nil
+	}
+	if strings.Contains(warnings, "not a git repository") {
+		return nil, nil
+	}
+	if first, _, _ := strings.Cut(strings.TrimSpace(warnings), "\n"); first != "" {
+		err = errors.Join(err, errors.New(first))
 	}
 	ignored := make(map[string]bool)
 	for _, p := range strings.Split(out, "\x00") {
@@ -34,5 +41,5 @@ func gitIgnoredPaths(projectPath string, relPaths []string) map[string]bool {
 			ignored[p] = true
 		}
 	}
-	return ignored
+	return ignored, err
 }
