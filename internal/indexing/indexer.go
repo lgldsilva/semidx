@@ -74,7 +74,8 @@ type Indexer struct {
 	worktree            string                          // when set, record this worktree's manifest + prune after indexing
 	projectPath         string                          // root path passed to IndexProject
 	pruneMissing        bool                            // when set, remove stored files absent from disk (document folders)
-	inventoryOK         bool                            // projectFiles is a complete scan (safe to prune against)
+	inventoryOK         bool                            // projectFiles comes from a successful scan (safe to prune against)
+	scan                ScanResult                      // the scan behind projectFiles; stored files it may have missed are kept
 
 	// Secret scan: when enabled, every file's content is scanned with gitleaks
 	// before chunking. Files with detected secrets are stored text-only (no
@@ -264,7 +265,10 @@ func (idx *Indexer) IndexProject(ctx context.Context, projectID int, projectPath
 	// Reset per-directory module cache for each project run so stale entries
 	// from a previous project do not leak into nested-module resolution.
 	idx.modulePathCache = make(map[string]modulePathCacheEntry)
-	idx.projectFiles, idx.inventoryOK = projectInventory(projectPath)
+	idx.projectFiles, idx.scan, idx.inventoryOK = projectInventory(projectPath)
+	if idx.scan.Partial() {
+		idx.log.Warn("partial scan; keeping indexed files it may have missed", "unreadable", idx.scan.Unreadable, "ignore_rules_err", idx.scan.IgnoreErr)
+	}
 
 	files, err := idx.resolveIndexFiles(ctx, projectID, projectPath, maxFiles)
 	if err != nil {
@@ -345,7 +349,8 @@ func (idx *Indexer) pruneOldVersions(ctx context.Context, projectID int, units [
 
 // pruneMissingFiles removes stored files (and archive entries) whose source is
 // no longer in the project tree. It runs only for prune-missing projects and
-// only against a complete inventory, so a failed scan never empties the index.
+// only against a successful inventory, and never for files the scan may have
+// missed, so a failed or partial scan never empties the index.
 func (idx *Indexer) pruneMissingFiles(ctx context.Context, projectID int) {
 	if !idx.pruneMissing || !idx.inventoryOK {
 		return
@@ -361,7 +366,7 @@ func (idx *Indexer) pruneMissingFiles(ctx context.Context, projectID int) {
 	}
 	for path := range stored {
 		owner, _, _ := strings.Cut(filepath.ToSlash(path), "!")
-		if strings.HasPrefix(path, "git:") || onDisk[owner] {
+		if strings.HasPrefix(path, "git:") || onDisk[owner] || idx.scan.Missed(owner) {
 			continue
 		}
 		if err := idx.db.DeleteFileByPath(ctx, projectID, path); err != nil {
@@ -694,12 +699,12 @@ func (idx *Indexer) recordWorktree(ctx context.Context, projectID int, manifest 
 }
 
 // carryPreviousVersions adds to manifest the previous entries of every file in
-// keep that this run did not record (an archive's entries are matched by their
-// "archive!entry" prefix). It reports false when the previous manifest cannot
+// keep, or possibly missed by the scan, that this run did not record (an
+// archive's entries are matched by their "archive!entry" prefix). It reports false when the previous manifest cannot
 // be read although files must be kept: the caller then leaves the stored
 // manifest untouched rather than drop their versions.
 func (idx *Indexer) carryPreviousVersions(ctx context.Context, projectID int, manifest map[string]string, keep map[string]bool) bool {
-	if len(keep) == 0 {
+	if len(keep) == 0 && !idx.scan.Partial() {
 		return true
 	}
 	editor, ok := idx.db.(store.WorktreeManifestEditor)
@@ -716,7 +721,8 @@ func (idx *Indexer) carryPreviousVersions(ctx context.Context, projectID int, ma
 			continue
 		}
 		owner, _, _ := strings.Cut(path, "!")
-		if keep[filepath.ToSlash(path)] || keep[filepath.ToSlash(owner)] {
+		if keep[filepath.ToSlash(path)] || keep[filepath.ToSlash(owner)] ||
+			idx.scan.Missed(filepath.ToSlash(owner)) {
 			manifest[path] = hash
 		}
 	}
@@ -745,67 +751,6 @@ func (idx *Indexer) markInFlight(ctx context.Context, projectID int, rel, hash s
 	if err := editor.AddWorktreeFile(ctx, projectID, pendingWorktree(idx.worktree), rel, hash); err != nil {
 		idx.logf("[warn] pending manifest %s: %s", rel, truncateErr(err, 200))
 	}
-}
-
-// ScanFiles walks projectPath, skipping ignored dirs and non-indexable files,
-// and caps the result at maxFiles (0 = unlimited). In git repositories the
-// walk additionally drops paths git ignores, so local tooling trees (build
-// output, vendored/cloned dependencies) never reach the index.
-func ScanFiles(projectPath string, maxFiles int) ([]string, error) {
-	var files, rels []string
-	err := filepath.WalkDir(projectPath, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil // skip unreadable entries
-		}
-		if d.IsDir() {
-			if chunker.IsIgnoredDir(d.Name()) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		rel, _ := filepath.Rel(projectPath, path)
-		if Eligible(rel) {
-			files = append(files, path)
-			rels = append(rels, rel)
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if ignored := gitIgnoredPaths(projectPath, rels); len(ignored) > 0 {
-		kept := make([]string, 0, len(files))
-		for i, f := range files {
-			if !ignored[filepath.ToSlash(rels[i])] {
-				kept = append(kept, f)
-			}
-		}
-		files = kept
-	}
-	if maxFiles > 0 && len(files) > maxFiles {
-		files = files[:maxFiles]
-	}
-	return files, nil
-}
-
-// projectInventory returns every eligible project-relative path, independent
-// of the incremental file set or --max-files limit used for this run. The
-// inventory lets language analyzers resolve source-root imports to their real
-// on-disk directories even when the current run only visits changed files.
-func projectInventory(projectPath string) ([]string, bool) {
-	files, err := ScanFiles(projectPath, 0)
-	if err != nil {
-		return nil, false
-	}
-	inventory := make([]string, 0, len(files))
-	for _, path := range files {
-		rel, err := filepath.Rel(projectPath, path)
-		if err != nil || rel == "." || !filepath.IsLocal(rel) {
-			continue
-		}
-		inventory = append(inventory, filepath.ToSlash(rel))
-	}
-	return inventory, true
 }
 
 // indexFile reads a file from disk and indexes its content. The outcome

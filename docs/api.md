@@ -343,8 +343,8 @@ non-zero only for batch (push) jobs. `404` if unknown.
 ### Push files (diff + batch)
 
 These power a client that uploads file contents for the server to chunk and
-embed (so provider credentials stay on the server). Used by the SDK; the CLI
-does not yet expose a push subcommand.
+embed (so provider credentials stay on the server). Used by the SDK and by
+`semidx push`.
 
 `POST /api/v1/projects/{project}/files/diff` (scope `write`) — report which of
 the client's files are stale (new/changed) or deleted:
@@ -356,6 +356,12 @@ the client's files are stale (new/changed) or deleted:
 ```json
 { "stale": ["main.go"], "deleted": ["old.go"] }
 ```
+
+`deleted` means "indexed, but not in the inventory you sent" — the server cannot
+see your disk. Confirm that a path is really gone, or that you exclude it on
+purpose, before copying it to the batch's `delete` list: a file that could not be read or a truncated scan looks
+exactly the same. `semidx push` does that check itself, whatever the server
+version.
 
 `POST /api/v1/projects/{project}/files/batch` (scope `write`) — upload contents
 to index and remove deleted paths.

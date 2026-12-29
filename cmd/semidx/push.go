@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -69,6 +71,12 @@ push for individual files when embedding fails.
 
 Requires a logged-in server: "semidx login <url> --token ..."
 
+A file leaves the server index only when it is confirmed gone from disk or when
+an ignore rule (such as .gitignore) now excludes it. Files that cannot be read,
+are cut by --max-files or sit under an inaccessible directory keep their indexed
+version and are reported. In a git repository, push stops before sending anything
+if git cannot apply every ignore rule.
+
 Binary files (JARs, images, compiled objects) are skipped — the push API
 transports content as JSON strings, which cannot represent arbitrary bytes.
 Use "semidx repo add" to index a full git repository server-side instead.`,
@@ -112,15 +120,16 @@ func runPush(cmd *cobra.Command, d *deps, o *pushOptions) error {
 		projectName = tgt.name
 	}
 
-	files, err := scanPushFiles(tgt, o.maxFiles, o.verbose)
+	scan, err := scanPushFiles(tgt, o.maxFiles, o.verbose)
 	if err != nil {
 		return err
 	}
-	if len(files) == 0 {
-		return nil // scanPushFiles already reported "no files"
-	}
-
-	if err := ensureServerProject(ctx, cli, projectName, o.model, tgt, o.verbose); err != nil {
+	files := scan.Files
+	if len(files) == 0 { // scanPushFiles already reported it
+		if known, err := knownProject(ctx, cli, projectName); err != nil || !known {
+			return err
+		}
+	} else if err := ensureServerProject(ctx, cli, projectName, o.model, tgt, o.verbose); err != nil {
 		return err
 	}
 
@@ -128,8 +137,8 @@ func runPush(cmd *cobra.Command, d *deps, o *pushOptions) error {
 	if workers < 1 {
 		workers = defaultPushWorkers
 	}
-	p := &pusher{d: d, cli: cli, tgt: tgt, projectName: projectName, model: o.model, verbose: o.verbose, workers: workers, batchSize: o.batchSize, sync: o.sync}
-	if o.embedLocally {
+	p := &pusher{d: d, cli: cli, tgt: tgt, projectName: projectName, model: o.model, verbose: o.verbose, workers: workers, batchSize: o.batchSize, sync: o.sync, scan: scan}
+	if o.embedLocally && len(files) > 0 {
 		return p.embedded(ctx, files)
 	}
 	return p.raw(ctx, files)
@@ -154,20 +163,30 @@ func validatePushPreconditions(d *deps, o *pushOptions) error {
 
 // scanPushFiles scans the target for indexable files. It prints progress and a
 // summary; an empty result (with nil error) means there is nothing to push.
-func scanPushFiles(tgt indexTarget, maxFiles int, verbose bool) ([]string, error) {
+func scanPushFiles(tgt indexTarget, maxFiles int, verbose bool) (indexing.ScanResult, error) {
 	if verbose {
 		fmt.Printf("Scanning %s ...\n", tgt.indexPath)
 	}
-	files, err := indexing.ScanFiles(tgt.indexPath, maxFiles)
+	scan, err := indexing.ScanProject(tgt.indexPath, maxFiles)
 	if err != nil {
-		return nil, fmt.Errorf("scan files: %w", err)
+		return scan, fmt.Errorf("scan files: %w", err)
+	}
+	files := scan.Files
+	if n := len(scan.Unreadable); n > 0 {
+		fmt.Fprintf(os.Stderr, "[warn] Could not list %d directories; what is indexed under them is kept: %s\n", n, strings.Join(scan.Unreadable, ", "))
+	}
+	if scan.IgnoreErr != nil {
+		return scan, fmt.Errorf("nothing was sent: git could not apply every ignore rule in %s, so ignored files could be uploaded: %w", tgt.indexPath, scan.IgnoreErr)
 	}
 	if len(files) == 0 {
 		fmt.Println("No indexable files found.")
-		return nil, nil
+		return scan, nil
+	}
+	if len(files) < scan.Total {
+		fmt.Printf("Limited to %d of %d files (--max-files); the others keep what is indexed\n", len(files), scan.Total)
 	}
 	fmt.Printf("Found %d files to push\n", len(files))
-	return files, nil
+	return scan, nil
 }
 
 // ensureServerProject creates the project on the server, tolerating an existing
@@ -184,6 +203,20 @@ func ensureServerProject(ctx context.Context, cli *client.Client, projectName, m
 		}
 	}
 	return nil
+}
+
+// knownProject reports whether the server has the project: a folder left without
+// indexable files may still have entries to remove, but creates nothing.
+func knownProject(ctx context.Context, cli *client.Client, name string) (bool, error) {
+	_, err := cli.GetProject(ctx, name)
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look up project %q: %w", name, err)
+	}
+	return true, nil
 }
 
 func pushGitURL(ctx context.Context, tgt indexTarget) string {
@@ -206,6 +239,8 @@ type pusher struct {
 	batchSize    int
 	sync         bool
 	projectFiles []string
+	unread       map[string]bool     // files hashFiles could not read this run
+	scan         indexing.ScanResult // what the walk found, excluded and could not see
 }
 
 // rel returns path relative to the push target, falling back to the absolute
@@ -238,6 +273,7 @@ func (p *pusher) raw(ctx context.Context, files []string) error {
 	if err != nil {
 		return fmt.Errorf("diff files: %w", err)
 	}
+	diff.Deleted = p.confirmDeleted(ctx, diff, contents)
 	if p.verbose {
 		fmt.Printf("  stale: %d, deleted: %d\n", len(diff.Stale), len(diff.Deleted))
 	}
@@ -253,11 +289,7 @@ func (p *pusher) raw(ctx context.Context, files []string) error {
 	}
 
 	// 4. Push — async (default) or sync.
-	start := time.Now()
-	if p.sync {
-		return p.pushSync(ctx, batch, diff.Deleted, start)
-	}
-	return p.pushAsync(ctx, batch, diff.Deleted, start)
+	return p.send(ctx, batch, diff.Deleted)
 }
 
 // pushSync sends files in one synchronous call (the old behaviour). If batchSize
@@ -279,7 +311,7 @@ func (p *pusher) pushSyncSingle(ctx context.Context, batch []client.BatchFile, d
 	fmt.Printf(doneFmt,
 		time.Since(start).Round(time.Millisecond),
 		resp.Indexed, resp.Chunks, resp.Deleted, resp.Errors)
-	return nil
+	return deletionFailure(len(deletions), resp.Deleted, resp.Errors)
 }
 
 // pushSyncBatched splits the batch into multiple synchronous calls. Deletions
@@ -308,7 +340,7 @@ func (p *pusher) pushSyncBatched(ctx context.Context, batch []client.BatchFile, 
 	fmt.Printf(doneFmt,
 		time.Since(start).Round(time.Millisecond),
 		totalIndexed, totalChunks, totalDeleted, totalErrors)
-	return nil
+	return deletionFailure(len(deletions), totalDeleted, totalErrors)
 }
 
 // pushAsync sends files using the async batch path. By default it sends one
@@ -346,7 +378,7 @@ func (p *pusher) pushAsyncSingle(ctx context.Context, batch []client.BatchFile, 
 	fmt.Printf(doneFmt,
 		time.Since(start).Round(time.Millisecond),
 		job.FilesIndexed, job.ChunksCreated, job.DeletedFiles, job.ErrorCount)
-	return nil
+	return deletionFailure(len(deletions), job.DeletedFiles, job.ErrorCount)
 }
 
 // pushAsyncBatched splits the batch into multiple async calls. Each batch is a
@@ -395,7 +427,7 @@ func (p *pusher) pushAsyncBatched(ctx context.Context, batch []client.BatchFile,
 	fmt.Printf(doneFmt,
 		time.Since(start).Round(time.Millisecond),
 		totalIndexed, totalChunks, totalDeleted, totalErrors)
-	return nil
+	return deletionFailure(len(deletions), totalDeleted, totalErrors)
 }
 
 // waitForJobWithProgress polls a project-scoped job and prints progress updates
@@ -495,9 +527,11 @@ func sortedPaths(paths map[string]string) []string {
 // hashFiles hashes every file and, for text files, collects their content.
 // It returns the path→hash and path→content maps plus the count of skipped
 // binary files. Both maps are keyed by the path relative to the push target.
+// Files that exist but cannot be read are recorded in p.unread and reported.
 func (p *pusher) hashFiles(files []string) (hashes, contents map[string]string, skippedBin int) {
 	hashes = make(map[string]string, len(files))
 	contents = make(map[string]string, len(files))
+	p.unread = map[string]bool{}
 	for i, path := range files {
 		if p.verbose && i%100 == 0 {
 			fmt.Printf("  hashing %d/%d ...\n", i+1, len(files))
@@ -507,6 +541,9 @@ func (p *pusher) hashFiles(files []string) (hashes, contents map[string]string, 
 		if rErr != nil {
 			if p.verbose {
 				fmt.Fprintf(os.Stderr, "[warn] %s: %v\n", rel, rErr)
+			}
+			if _, statErr := os.Lstat(path); !errors.Is(statErr, fs.ErrNotExist) { // else: removed since the scan
+				p.unread[rel] = true
 			}
 			continue
 		}
@@ -520,6 +557,7 @@ func (p *pusher) hashFiles(files []string) (hashes, contents map[string]string, 
 			}
 		}
 	}
+	p.reportUnread()
 	return hashes, contents, skippedBin
 }
 
@@ -589,7 +627,12 @@ func (p *pusher) embedded(ctx context.Context, files []string) error {
 	}
 	// Compute the server diff even for local embedding so removed files are
 	// deleted and empty files are represented as explicit updates.
-	hashes, _, skippedBin := p.hashFiles(files)
+	hashes, contents, skippedBin := p.hashFiles(files)
+	for rel := range contents { // the server refuses these when embedded locally
+		if privacy.IsSensitive(rel) {
+			delete(contents, rel)
+		}
+	}
 	p.projectFiles = sortedPaths(hashes)
 	if skippedBin > 0 {
 		fmt.Printf("Skipped %d binary files (JARs, images, etc.)\n", skippedBin)
@@ -598,6 +641,7 @@ func (p *pusher) embedded(ctx context.Context, files []string) error {
 	if err != nil {
 		return fmt.Errorf("diff files: %w", err)
 	}
+	diff.Deleted = p.confirmDeleted(ctx, diff, contents)
 	fmt.Printf("Embedding locally with model %s (workers: %d; stale: %d, deleted: %d)\n", p.model, p.workers, len(diff.Stale), len(diff.Deleted))
 
 	// 2. Read files, chunk, embed concurrently — same pattern as the indexer.
@@ -614,10 +658,7 @@ func (p *pusher) embedded(ctx context.Context, files []string) error {
 	}
 
 	// 3. Push all locally embedded files, together with server-side deletions.
-	if p.sync {
-		return p.pushSync(ctx, batch, diff.Deleted, time.Now())
-	}
-	return p.pushAsync(ctx, batch, diff.Deleted, time.Now())
+	return p.send(ctx, batch, diff.Deleted)
 }
 
 // embedAll runs the concurrent read/chunk/embed pipeline over files and returns

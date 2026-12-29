@@ -30,7 +30,7 @@ func TestRunStdinCheckIgnore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out, err := RunStdin(context.Background(), dir,
+	out, _, err := RunStdin(context.Background(), dir,
 		"ignored.txt\x00kept.txt\x00", "check-ignore", "-z", "--stdin")
 	if err != nil {
 		t.Fatalf("RunStdin check-ignore: %v", err)
@@ -46,7 +46,7 @@ func TestRunStdinCheckIgnore(t *testing.T) {
 func TestRunStdinOutsideRepositoryFails(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	if _, err := RunStdin(context.Background(), dir,
+	if _, _, err := RunStdin(context.Background(), dir,
 		"a\x00", "check-ignore", "-z", "--stdin"); err == nil {
 		t.Error("expected error outside a git repository")
 	}
