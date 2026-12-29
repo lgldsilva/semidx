@@ -17,17 +17,27 @@ type ScanResult struct {
 	Unreadable []string // project-relative slash paths ("." = the root) the walk could not list
 
 	// GitIgnored holds the slash paths this scan dropped because git ignores
-	// them. It is nil when IgnoreErr is set: the rules were not fully applied, so
-	// nothing is proven ignored.
+	// them. When IgnoreErr is set git did not apply every rule, so they are not
+	// proven ignored.
 	GitIgnored map[string]bool
 	IgnoreErr  error
+}
+
+// Partial reports whether the scan may have missed files.
+func (r ScanResult) Partial() bool { return len(r.Unreadable) > 0 || r.IgnoreErr != nil }
+
+// Missed reports whether the slash path rel may be absent from Files because of
+// a failure: it lies under an entry the walk could not list, or was dropped by
+// ignore rules git could not fully apply.
+func (r ScanResult) Missed(rel string) bool {
+	return underAny(r.Unreadable, rel) || (r.IgnoreErr != nil && r.GitIgnored[rel])
 }
 
 // Excludes reports whether an exclusion rule, and not a failure or the file cap,
 // kept the slash path rel out of the scan: an ignored directory name, a file
 // type that is not indexed, or a git ignore rule.
 func (r ScanResult) Excludes(rel string) bool {
-	if r.GitIgnored[rel] {
+	if r.IgnoreErr == nil && r.GitIgnored[rel] {
 		return true
 	}
 	parts := strings.Split(rel, "/")
@@ -82,10 +92,8 @@ func ScanProject(projectPath string, maxFiles int) (ScanResult, error) {
 		Files:      files,
 		Total:      len(files),
 		Unreadable: dropIgnored(unreadable, ignoredDirs, unreadable),
+		GitIgnored: ignored,
 		IgnoreErr:  ignoreErr,
-	}
-	if ignoreErr == nil {
-		res.GitIgnored = ignored
 	}
 	if maxFiles > 0 && len(files) > maxFiles {
 		res.Files = files[:maxFiles]
@@ -119,21 +127,21 @@ func underAny(dirs []string, rel string) bool {
 
 // projectInventory returns every eligible project-relative path, independent
 // of the incremental file set or --max-files limit used for this run, plus the
-// directories that could not be listed. The inventory lets language analyzers
-// resolve source-root imports to their real on-disk directories even when the
-// current run only visits changed files.
-func projectInventory(projectPath string) (inventory, unreadable []string, ok bool) {
-	res, err := ScanProject(projectPath, 0)
+// scan it comes from. The inventory lets language analyzers resolve source-root
+// imports to their real on-disk directories even when the current run only
+// visits changed files.
+func projectInventory(projectPath string) (inventory []string, scan ScanResult, ok bool) {
+	scan, err := ScanProject(projectPath, 0)
 	if err != nil {
-		return nil, nil, false
+		return nil, scan, false
 	}
-	inventory = make([]string, 0, len(res.Files))
-	for _, path := range res.Files {
+	inventory = make([]string, 0, len(scan.Files))
+	for _, path := range scan.Files {
 		rel, err := filepath.Rel(projectPath, path)
 		if err != nil || rel == "." || !filepath.IsLocal(rel) {
 			continue
 		}
 		inventory = append(inventory, filepath.ToSlash(rel))
 	}
-	return inventory, res.Unreadable, true
+	return inventory, scan, true
 }

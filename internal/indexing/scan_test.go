@@ -145,3 +145,62 @@ func TestGitIgnoredPathsFailureIsNotProof(t *testing.T) {
 		t.Errorf("ScanProject = %+v, %v; want the failure reported and a.md not excluded", res, err)
 	}
 }
+
+// TestIndexKeepsFilesDroppedByPartialIgnoreRules is a regression test: with a
+// nested .gitignore unreadable, git lists sub/keep.md as ignored although that
+// file re-includes it, and the local index pruned it.
+func TestIndexKeepsFilesDroppedByPartialIgnoreRules(t *testing.T) {
+	setup := func(t *testing.T) string {
+		root := t.TempDir()
+		newGitRepo(t, root)
+		write(t, filepath.Join(root, ".gitignore"), "*.md\n")
+		write(t, filepath.Join(root, "sub", ".gitignore"), "!keep.md\n")
+		for _, rel := range []string{"a.go", "gone.go", "sub/keep.md"} {
+			write(t, filepath.Join(root, rel), "package a\n// "+rel+"\n")
+		}
+		return root
+	}
+	damage := func(t *testing.T, root string) {
+		if err := os.Remove(filepath.Join(root, "gone.go")); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(root, "sub", ".gitignore")
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
+		if _, err := os.ReadFile(path); err == nil {
+			t.Skip("permissions are not enforced here")
+		}
+	}
+	check := func(t *testing.T, got map[string]bool) {
+		if !got["a.go"] || !got["sub/keep.md"] || got["gone.go"] {
+			t.Errorf("indexed = %v, want a.go and sub/keep.md only", got)
+		}
+	}
+	t.Run("docs", func(t *testing.T) {
+		root := setup(t)
+		st, pid := docsTestStore(t)
+		docsIndex(t, st, pid, root)
+		damage(t, root)
+		docsIndex(t, st, pid, root)
+		got := map[string]bool{}
+		for path := range storedHashes(t, st, pid) {
+			got[path] = true
+		}
+		check(t, got)
+	})
+	t.Run("worktree", func(t *testing.T) {
+		root := setup(t)
+		st, pid := newWorktreeTestStore(t)
+		for run := range 2 {
+			if run == 1 {
+				damage(t, root)
+			}
+			if _, err := worktreeIndexer(st, &fakeEmbedder{}).IndexProject(context.Background(), pid, root, "m", 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check(t, worktreePaths(t, st, pid))
+	})
+}

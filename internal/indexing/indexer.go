@@ -75,7 +75,7 @@ type Indexer struct {
 	projectPath         string                          // root path passed to IndexProject
 	pruneMissing        bool                            // when set, remove stored files absent from disk (document folders)
 	inventoryOK         bool                            // projectFiles comes from a successful scan (safe to prune against)
-	unreadableDirs      []string                        // project-relative dirs the scan could not list; their stored files are kept
+	scan                ScanResult                      // the scan behind projectFiles; stored files it may have missed are kept
 
 	// Secret scan: when enabled, every file's content is scanned with gitleaks
 	// before chunking. Files with detected secrets are stored text-only (no
@@ -265,9 +265,9 @@ func (idx *Indexer) IndexProject(ctx context.Context, projectID int, projectPath
 	// Reset per-directory module cache for each project run so stale entries
 	// from a previous project do not leak into nested-module resolution.
 	idx.modulePathCache = make(map[string]modulePathCacheEntry)
-	idx.projectFiles, idx.unreadableDirs, idx.inventoryOK = projectInventory(projectPath)
-	if len(idx.unreadableDirs) > 0 {
-		idx.log.Warn("directories could not be listed; keeping what is indexed under them", "dirs", idx.unreadableDirs)
+	idx.projectFiles, idx.scan, idx.inventoryOK = projectInventory(projectPath)
+	if idx.scan.Partial() {
+		idx.log.Warn("partial scan; keeping indexed files it may have missed", "unreadable", idx.scan.Unreadable, "ignore_rules_err", idx.scan.IgnoreErr)
 	}
 
 	files, err := idx.resolveIndexFiles(ctx, projectID, projectPath, maxFiles)
@@ -349,8 +349,8 @@ func (idx *Indexer) pruneOldVersions(ctx context.Context, projectID int, units [
 
 // pruneMissingFiles removes stored files (and archive entries) whose source is
 // no longer in the project tree. It runs only for prune-missing projects and
-// only against a successful inventory, and never under a directory the scan could
-// not list, so a failed or partial scan never empties the index.
+// only against a successful inventory, and never for files the scan may have
+// missed, so a failed or partial scan never empties the index.
 func (idx *Indexer) pruneMissingFiles(ctx context.Context, projectID int) {
 	if !idx.pruneMissing || !idx.inventoryOK {
 		return
@@ -366,7 +366,7 @@ func (idx *Indexer) pruneMissingFiles(ctx context.Context, projectID int) {
 	}
 	for path := range stored {
 		owner, _, _ := strings.Cut(filepath.ToSlash(path), "!")
-		if strings.HasPrefix(path, "git:") || onDisk[owner] || underAny(idx.unreadableDirs, owner) {
+		if strings.HasPrefix(path, "git:") || onDisk[owner] || idx.scan.Missed(owner) {
 			continue
 		}
 		if err := idx.db.DeleteFileByPath(ctx, projectID, path); err != nil {
@@ -699,13 +699,12 @@ func (idx *Indexer) recordWorktree(ctx context.Context, projectID int, manifest 
 }
 
 // carryPreviousVersions adds to manifest the previous entries of every file in
-// keep, or under a directory the scan could not list, that this run did not
-// record (an archive's entries are matched by their
-// "archive!entry" prefix). It reports false when the previous manifest cannot
+// keep, or possibly missed by the scan, that this run did not record (an
+// archive's entries are matched by their "archive!entry" prefix). It reports false when the previous manifest cannot
 // be read although files must be kept: the caller then leaves the stored
 // manifest untouched rather than drop their versions.
 func (idx *Indexer) carryPreviousVersions(ctx context.Context, projectID int, manifest map[string]string, keep map[string]bool) bool {
-	if len(keep) == 0 && len(idx.unreadableDirs) == 0 {
+	if len(keep) == 0 && !idx.scan.Partial() {
 		return true
 	}
 	editor, ok := idx.db.(store.WorktreeManifestEditor)
@@ -723,7 +722,7 @@ func (idx *Indexer) carryPreviousVersions(ctx context.Context, projectID int, ma
 		}
 		owner, _, _ := strings.Cut(path, "!")
 		if keep[filepath.ToSlash(path)] || keep[filepath.ToSlash(owner)] ||
-			underAny(idx.unreadableDirs, filepath.ToSlash(owner)) {
+			idx.scan.Missed(filepath.ToSlash(owner)) {
 			manifest[path] = hash
 		}
 	}
