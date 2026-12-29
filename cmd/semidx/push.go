@@ -311,7 +311,7 @@ func (p *pusher) pushSyncSingle(ctx context.Context, batch []client.BatchFile, d
 	fmt.Printf(doneFmt,
 		time.Since(start).Round(time.Millisecond),
 		resp.Indexed, resp.Chunks, resp.Deleted, resp.Errors)
-	return deletionFailure(batch, deletions, resp.Indexed, resp.Deleted, resp.Errors)
+	return deletionFailure(len(deletions), resp.Deleted, resp.Errors)
 }
 
 // pushSyncBatched splits the batch into multiple synchronous calls. Deletions
@@ -340,7 +340,7 @@ func (p *pusher) pushSyncBatched(ctx context.Context, batch []client.BatchFile, 
 	fmt.Printf(doneFmt,
 		time.Since(start).Round(time.Millisecond),
 		totalIndexed, totalChunks, totalDeleted, totalErrors)
-	return deletionFailure(batch, deletions, totalIndexed, totalDeleted, totalErrors)
+	return deletionFailure(len(deletions), totalDeleted, totalErrors)
 }
 
 // pushAsync sends files using the async batch path. By default it sends one
@@ -378,7 +378,7 @@ func (p *pusher) pushAsyncSingle(ctx context.Context, batch []client.BatchFile, 
 	fmt.Printf(doneFmt,
 		time.Since(start).Round(time.Millisecond),
 		job.FilesIndexed, job.ChunksCreated, job.DeletedFiles, job.ErrorCount)
-	return deletionFailure(batch, deletions, job.FilesIndexed, job.DeletedFiles, job.ErrorCount)
+	return deletionFailure(len(deletions), job.DeletedFiles, job.ErrorCount)
 }
 
 // pushAsyncBatched splits the batch into multiple async calls. Each batch is a
@@ -427,7 +427,7 @@ func (p *pusher) pushAsyncBatched(ctx context.Context, batch []client.BatchFile,
 	fmt.Printf(doneFmt,
 		time.Since(start).Round(time.Millisecond),
 		totalIndexed, totalChunks, totalDeleted, totalErrors)
-	return deletionFailure(batch, deletions, totalIndexed, totalDeleted, totalErrors)
+	return deletionFailure(len(deletions), totalDeleted, totalErrors)
 }
 
 // waitForJobWithProgress polls a project-scoped job and prints progress updates

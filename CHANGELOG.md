@@ -67,7 +67,8 @@ each GitHub Release.
   refusal used to disable them all), removes the last file of a folder left
   without indexable files, and fails when the server reports a failed deletion,
   including that of an emptied file. A clone that is not a registered submodule
-  keeps following the rules of the repository it sits in.
+  follows the rules of the repository it sits in and also its own, including its
+  `.git/info/exclude`.
 - Local indexing keeps stored files that a partial scan may have missed (a
   directory it could not list, ignore rules git could not fully apply) instead
   of pruning them.

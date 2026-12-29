@@ -166,46 +166,39 @@ func (p *pusher) possibleRoots(ctx context.Context) []string {
 // errNotDeleted marks removals the server reported as failed.
 var errNotDeleted = errors.New("the server failed to delete")
 
-// deletionFailure turns removals the server reported as failed into an error, so
-// the command does not end as a success. Sending a file without content also
-// asks for a removal; send keeps those in requests of their own.
-func deletionFailure(batch []client.BatchFile, deletions []string, indexed, deleted, serverErrors int) error {
-	requested := len(deletions)
-	if len(batch) > 0 && isBlank(batch[0]) {
-		requested, deleted = len(batch), indexed
-	}
+// deletionFailure turns deletions the server reported as failed into an error,
+// so the command does not end as a success.
+func deletionFailure(requested, deleted, serverErrors int) error {
 	if serverErrors == 0 || deleted >= requested {
 		return nil
 	}
 	return fmt.Errorf("%w %d of %d files from the index; run push again", errNotDeleted, requested-deleted, requested)
 }
 
-// isBlank reports whether the server removes the file instead of indexing it.
-func isBlank(f client.BatchFile) bool {
-	return len(f.Chunks) == 0 && strings.TrimSpace(f.Content) == ""
-}
-
-// send pushes the batch and the deletions. Files without content go in a request
-// of their own: the server only counts errors, and a failed removal must not be
-// mistaken for a file it could not index.
+// send pushes the batch and the deletions. Files without content are sent as
+// deletions: that is what the server does with them, and v0.51.0 rejects them as
+// files. Deleting one that was never indexed is not an error. They go in a request
+// of their own, because the server hides the paths a request deletes from the
+// import resolution of its files, and an empty __init__.py is still on disk. That
+// request goes first: the last one sets the project's status, which is where
+// indexing errors show.
 func (p *pusher) send(ctx context.Context, batch []client.BatchFile, deletions []string) error {
 	push := p.pushAsync
 	if p.sync {
 		push = p.pushSync
 	}
-	var filled, blank []client.BatchFile
+	var filled []client.BatchFile
+	var blank []string
 	for _, f := range batch {
-		if isBlank(f) {
-			blank = append(blank, f)
+		if len(f.Chunks) == 0 && strings.TrimSpace(f.Content) == "" {
+			blank = append(blank, f.Path)
 		} else {
 			filled = append(filled, f)
 		}
 	}
-	// Emptied files go first: the last request sets the project's status, which is
-	// where indexing errors show.
 	var err error
 	if len(blank) > 0 {
-		err = push(ctx, blank, nil, time.Now())
+		err = push(ctx, nil, blank, time.Now())
 	}
 	if len(filled) == 0 && len(deletions) == 0 || err != nil && !errors.Is(err, errNotDeleted) {
 		return err

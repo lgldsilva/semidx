@@ -261,6 +261,33 @@ func TestScanAppliesRulesAroundSubmodules(t *testing.T) {
 	}
 }
 
+// TestScanAppliesPrivateRulesOfLooseClone: what a clone excludes only in its own
+// .git/info/exclude stays out, with or without submodules around, and what the
+// outer repository ignores stays out too.
+func TestScanAppliesPrivateRulesOfLooseClone(t *testing.T) {
+	root := t.TempDir()
+	newGitRepo(t, root)
+	write(t, filepath.Join(root, ".gitignore"), "outer.md\n")
+	for _, clone := range []string{"loose", "loose/deep"} {
+		write(t, filepath.Join(root, clone, "a.md"), "a")
+		newGitRepo(t, filepath.Join(root, clone))
+		write(t, filepath.Join(root, clone, ".git", "info", "exclude"), "private.md\n")
+	}
+	for _, dir := range []string{".", "loose", "loose/deep"} {
+		for _, name := range []string{"a.md", "outer.md", "private.md"} {
+			write(t, filepath.Join(root, dir, name), name)
+		}
+	}
+	got, scan, ok := projectInventory(root)
+	if !ok || scan.IgnoreErr != nil {
+		t.Fatalf("scan = %+v", scan)
+	}
+	slices.Sort(got)
+	if want := []string{"a.md", "loose/a.md", "loose/deep/a.md", "private.md"}; !slices.Equal(got, want) {
+		t.Errorf("inventory = %v, want %v", got, want)
+	}
+}
+
 // TestScanKeepsDirWhoseExclusionIsUnproven is a regression test: with both a
 // nested .gitignore and a directory it re-includes unreadable, git answered that
 // the directory is ignored and the local index pruned what it held.

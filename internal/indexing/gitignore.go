@@ -35,46 +35,84 @@ func gitIgnoredPaths(projectPath string, relPaths []string) (map[string]bool, er
 	return ignored, err
 }
 
-// ignoredIn is checkIgnore for a tree that may hold submodules: git refuses to
-// judge their files from outside, so each one decides about its own.
+// ignoredIn is checkIgnore for a tree that may hold other repositories. Git
+// refuses to judge the files of a submodule from outside, so only the submodule
+// decides about them. A clone that merely sits in the tree obeys the outer rules
+// and also its own, which git does not read from outside (.git/info/exclude).
 func ignoredIn(dir string, paths []string) (map[string]bool, error) {
 	ignored, err := checkIgnore(dir, paths)
-	if !errors.Is(err, errInSubmodule) {
-		return ignored, err
-	}
-	links, linksErr := submodules(dir)
-	if linksErr != nil {
-		return nil, linksErr
-	}
-	byRepo := map[string][]string{}
-	for _, p := range paths {
-		repo := "."
-		for parent := path.Dir(p); parent != "."; parent = path.Dir(parent) {
-			if links[parent] {
-				repo = parent
-				break
-			}
+	var links map[string]bool
+	if errors.Is(err, errInSubmodule) {
+		var linksErr error
+		if links, linksErr = submodules(dir); linksErr != nil {
+			return nil, linksErr
 		}
-		byRepo[repo] = append(byRepo[repo], strings.TrimPrefix(p, repo+"/"))
+		outer := outsideOf(links, paths)
+		if len(outer) == len(paths) {
+			return nil, err // git refused for a submodule it does not list: no progress
+		}
+		ignored, err = checkIgnore(dir, outer)
 	}
-	if len(byRepo["."]) == len(paths) {
-		return nil, err // git refused for a submodule it does not list: no progress
-	}
-	ignored = make(map[string]bool)
-	var errs error
-	for repo, files := range byRepo {
-		found, err := ignoredIn(filepath.Join(dir, filepath.FromSlash(repo)), files)
-		errs = errors.Join(errs, err)
+	for repo, files := range byNestedRepo(dir, links, paths, ignored) {
+		found, repoErr := ignoredIn(filepath.Join(dir, filepath.FromSlash(repo)), files)
+		err = errors.Join(err, repoErr)
 		for rel := range found {
 			ignored[path.Join(repo, rel)] = true
 		}
 	}
-	return ignored, errs
+	return ignored, err
+}
+
+// outsideOf returns the paths that are not inside one of the submodules.
+func outsideOf(links map[string]bool, paths []string) []string {
+	var out []string
+	for _, p := range paths {
+		if outermostParent(p, func(parent string) bool { return links[parent] }) == "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// byNestedRepo groups the paths not ignored yet by the outermost repository
+// inside dir that holds them, relative to it. Paths of dir's own repository are
+// left out.
+func byNestedRepo(dir string, links map[string]bool, paths []string, ignored map[string]bool) map[string][]string {
+	known := map[string]bool{}
+	isRepo := func(parent string) bool {
+		repo, seen := known[parent]
+		if !seen {
+			_, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(parent), ".git"))
+			repo = err == nil || links[parent]
+			known[parent] = repo
+		}
+		return repo
+	}
+	out := map[string][]string{}
+	for _, p := range paths {
+		if ignored[p] {
+			continue
+		}
+		if repo := outermostParent(p, isRepo); repo != "" {
+			out[repo] = append(out[repo], strings.TrimPrefix(p, repo+"/"))
+		}
+	}
+	return out
+}
+
+// outermostParent returns the shortest parent of the slash path p that matches,
+// or "".
+func outermostParent(p string, match func(parent string) bool) string {
+	for i, c := range p {
+		if c == '/' && match(p[:i]) {
+			return p[:i]
+		}
+	}
+	return ""
 }
 
 // submodules returns the paths under dir that its repository registers as
-// submodules (gitlinks). A clone that merely sits in the tree is not one: the
-// outer repository's rules apply to it.
+// submodules (gitlinks).
 func submodules(dir string) (map[string]bool, error) {
 	out, _, err := gitexec.RunStdin(context.Background(), dir, "", "ls-files", "--stage", "-z")
 	if err != nil {

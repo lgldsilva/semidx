@@ -33,8 +33,13 @@ type pushServer struct {
 	posts []string          // paths whose content was uploaded, plus "project" per creation
 	stuck string            // path whose deletion fails
 	last  string            // counters of the last batch, as JSON fields
+	v0510 bool              // reject empty files and report every deletion as done
+	reqs  []batchRequest    // files/batch requests, in order
 	*httptest.Server
 }
+
+// batchRequest is what one files/batch request asked for.
+type batchRequest struct{ files, deletes []string }
 
 func newPushServer(t *testing.T) *pushServer {
 	t.Helper()
@@ -88,6 +93,11 @@ func (s *pushServer) batch(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	req := batchRequest{deletes: slices.Sorted(slices.Values(body.Delete))}
+	for _, f := range body.Files {
+		req.files = append(req.files, f.Path)
+	}
+	s.reqs = append(s.reqs, req)
 	deleted, failed := 0, 0
 	for _, path := range body.Delete {
 		if path == s.stuck {
@@ -100,7 +110,7 @@ func (s *pushServer) batch(w http.ResponseWriter, r *http.Request) {
 	indexed := 0
 	for _, f := range body.Files {
 		s.posts = append(s.posts, f.Path)
-		if f.Path == s.stuck {
+		if f.Path == s.stuck || s.v0510 && f.Content == "" {
 			failed++
 			continue
 		}
@@ -378,7 +388,8 @@ func TestPushAppliesIgnoreRulesAcrossSubmodules(t *testing.T) {
 	for _, clone := range []string{"scratch", "loose"} { // not submodules: the outer rules apply
 		gitInit(t, filepath.Join(root, clone))
 	}
-	writeTree(t, root, "loose/outer.md")
+	writeTree(t, root, "loose/outer.md", "loose/credentials.json", "loose/.git/info/exclude")
+	writeRaw(t, "credentials.json\n", root, "loose/.git/info/exclude")
 	writeRaw(t, "outer.md\nscratch/\n", root, ".gitignore")
 	s.push(t, root)
 	s.want(t, "a.md", "deps/lib/x.md", "deps/lib/deep/y.md", "loose/z.md")
@@ -572,8 +583,31 @@ func TestPushSubfolderDropsIgnoredFile(t *testing.T) {
 	}
 }
 
+// TestPushEmptyFilesOnOldServer is a regression test: server v0.51.0 rejects
+// files without content, so a project with an empty file that was never indexed
+// failed on every push.
+func TestPushEmptyFilesOnOldServer(t *testing.T) {
+	t.Parallel()
+	for mode, args := range pushModes {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			s, root := newPushServer(t), t.TempDir()
+			s.v0510 = true
+			writeTree(t, root, "a.py", "b.py")
+			writeRaw(t, "", root, "__init__.py")
+			for range 2 {
+				s.push(t, root, args...)
+				s.want(t, "a.py", "b.py")
+			}
+			writeRaw(t, "", root, "b.py")
+			s.push(t, root, args...)
+			s.want(t, "a.py")
+		})
+	}
+}
+
 // TestPushFailsWhenServerCannotEmpty is a regression test: an emptied file is
-// removed through its empty content, and a failure there ended as a success. An
+// removed by push, and a failure there ended as a success. An
 // indexing error in the same push is still not a failed removal.
 func TestPushFailsWhenServerCannotEmpty(t *testing.T) {
 	t.Parallel()
@@ -585,14 +619,19 @@ func TestPushFailsWhenServerCannotEmpty(t *testing.T) {
 			s.push(t, root)
 			writeTree(t, root, "b.md", "c.md")
 			writeRaw(t, "", root, "secret.md")
-			s.posts = nil
 			writeRaw(t, "\n", root, "empty.md")
+			s.reqs = nil
 			s.stuck = "b.md"
 			if err := s.tryPush(root, args...); err != nil {
 				t.Errorf("push = %v, want an indexing error only reported", err)
 			}
-			if s.posts[0] == "b.md" || s.posts[0] == "c.md" {
-				t.Errorf("posts = %v, want the emptied files first", s.posts)
+			for i, req := range s.reqs {
+				if first := i == 0; first != slices.Equal(req.deletes, []string{"empty.md", "secret.md"}) || first != (len(req.files) == 0) {
+					t.Errorf("requests = %v, want the emptied files deleted by the first one alone", s.reqs)
+				}
+			}
+			if len(s.reqs) < 2 {
+				t.Errorf("requests = %v, want the other files sent too", s.reqs)
 			}
 			s.want(t, "a.md", "c.md")
 			s.index["secret.md"], s.stuck = "h", "secret.md"
