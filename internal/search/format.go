@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/lgldsilva/semidx/internal/store"
@@ -68,8 +69,17 @@ func writeResultHeader(w io.Writer, i int, r store.SearchResult, keyword bool) e
 	if _, err := fmt.Fprintf(w, "--- Result %d (%s) ---\n", i+1, label); err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintf(w, "File: %s\n", formatLoc(r.FilePath, r.StartLine, r.EndLine)); err != nil {
+	location := formatLoc(r.FilePath, r.StartLine, r.EndLine)
+	if r.LocalLines != nil && r.StartLine < 1 {
+		location = r.FilePath + " (no indexed line)"
+	}
+	if _, err := fmt.Fprintf(w, "File: %s\n", location); err != nil {
 		return err
+	}
+	if r.LocalLines != nil {
+		if _, err := fmt.Fprintf(w, "Local: %s\n", describeLocalLines(r.FilePath, r.LocalLines)); err != nil {
+			return err
+		}
 	}
 	if r.Stale {
 		if _, err := fmt.Fprintf(w, "Stale: yes — file changed since indexing; re-read before editing\n"); err != nil {
@@ -89,13 +99,40 @@ func writeResultHeader(w io.Writer, i int, r store.SearchResult, keyword bool) e
 
 // writeResultBody prints the (optionally line-numbered) content preview.
 func (f HumanFormatter) writeResultBody(w io.Writer, r store.SearchResult, preview, pad int) error {
-	content := truncatePreview(r.Content, preview)
-	if f.NoLineNums || r.StartLine < 1 || r.EndLine < r.StartLine {
+	body, line := previewLocation(r)
+	content := truncatePreview(body, preview)
+	if f.NoLineNums || line < 1 || r.EndLine < r.StartLine {
 		_, err := fmt.Fprintf(w, "%s\n\n", content)
 		return err
 	}
-	_, err := fmt.Fprintf(w, "%s\n\n", prefixLineNumbers(content, r.StartLine, pad))
+	_, err := fmt.Fprintf(w, "%s\n\n", prefixLineNumbers(content, line, pad))
 	return err
+}
+
+// Both preview formats trim leading whitespace. Count skipped lines so
+// the first visible line still points to its exact place in the checkout.
+func previewLocation(r store.SearchResult) (string, int) {
+	ll := r.LocalLines
+	if ll == nil {
+		return r.Content, r.StartLine
+	}
+	if ll.Status != store.LocalLinesConfirmed {
+		return r.Content, 0 // no reliable local numbers for this preview
+	}
+	body := ll.Preview
+	if body == "" {
+		body = r.Content
+	}
+	visible := strings.TrimLeftFunc(body, unicode.IsSpace)
+	skipped := strings.Count(body[:len(body)-len(visible)], "\n")
+	return visible, ll.StartLine + skipped
+}
+
+func describeLocalLines(path string, ll *store.LocalLines) string {
+	if ll.Status == store.LocalLinesConfirmed {
+		return formatLoc(strings.ReplaceAll(path, `\`, "/"), ll.StartLine, ll.EndLine) + " — location confirmed in the current checkout"
+	}
+	return fmt.Sprintf("location not confirmed (%s)", ll.Reason)
 }
 
 // formatConfidence renders the v2 confidence tag for human output: empty when
@@ -143,21 +180,30 @@ func prefixLineNumbers(content string, startLine, padWidth int) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// GrepFormatter renders classic grep output: <fullpath>:<line>:<first line>.
-// This is the format the sgrep workflow depends on. The line number comes from
-// the stored chunk (SearchResult.StartLine), so no file read is needed.
+// GrepFormatter emits only usable addresses. With --local-lines, report
+// unconfirmed hits separately so editors never jump to a guessed line.
 type GrepFormatter struct {
 	ProjectPath string
+	Warnings    io.Writer
 }
 
 func (f GrepFormatter) Format(w io.Writer, resp *Response) error {
 	for _, r := range resp.Results {
-		full := filepath.Join(f.ProjectPath, r.FilePath)
-		line := r.StartLine
-		if line < 1 {
-			line = 1
+		if ll := r.LocalLines; ll != nil && ll.Status != store.LocalLinesConfirmed {
+			if f.Warnings != nil {
+				if _, err := fmt.Fprintf(f.Warnings, "[warn] %q: %s\n", r.FilePath, describeLocalLines(r.FilePath, ll)); err != nil {
+					return err
+				}
+			}
+			continue
 		}
-		if _, err := fmt.Fprintf(w, "%s:%d:%s\n", full, line, firstNonEmptyLine(r.Content)); err != nil {
+		path := r.FilePath
+		if r.LocalLines != nil {
+			path = strings.ReplaceAll(path, `\`, "/")
+		}
+		full := filepath.Join(f.ProjectPath, path)
+		body, line := previewLocation(r)
+		if _, err := fmt.Fprintf(w, "%s:%d:%s\n", full, max(1, line), firstNonEmptyLine(body)); err != nil {
 			return err
 		}
 	}
@@ -180,6 +226,7 @@ func (JSONFormatter) Format(w io.Writer, resp *Response) error {
 		IndexedAt  string  `json:"indexed_at,omitempty"`
 		Source     string  `json:"source,omitempty"`
 		GraphDepth int     `json:"graph_depth,omitempty"`
+		*store.LocalLines
 	}
 	out := struct {
 		Project      string `json:"project"`
@@ -215,6 +262,7 @@ func (JSONFormatter) Format(w io.Writer, resp *Response) error {
 			Confidence: r.Confidence, Symbol: r.Symbol,
 			Stale: r.Stale, IndexedAt: indexedAt,
 			Source: r.Source, GraphDepth: r.GraphDepth,
+			LocalLines: r.LocalLines,
 		})
 	}
 	enc := json.NewEncoder(w)

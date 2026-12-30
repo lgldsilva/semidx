@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/lgldsilva/semidx/internal/search"
+	"github.com/lgldsilva/semidx/internal/store"
 )
 
 // RenderSearchJSON emits one project's results via the standard JSONFormatter, or
@@ -29,6 +30,7 @@ func RenderSearchJSON(w io.Writer, results []NamedResult, took []time.Duration) 
 		GraphDepth int     `json:"graph_depth,omitempty"`
 		Stale      bool    `json:"stale,omitempty"`
 		IndexedAt  string  `json:"indexed_at,omitempty"`
+		*store.LocalLines
 	}
 	type proj struct {
 		Project      string `json:"project"`
@@ -65,6 +67,7 @@ func RenderSearchJSON(w io.Writer, results []NamedResult, took []time.Duration) 
 				Score: r.Score, Content: r.Content, Confidence: r.Confidence,
 				Symbol: r.Symbol, Source: r.Source, GraphDepth: r.GraphDepth,
 				Stale: r.Stale, IndexedAt: indexedAt,
+				LocalLines: r.LocalLines,
 			})
 		}
 		out.Projects = append(out.Projects, p)

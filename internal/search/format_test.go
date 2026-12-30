@@ -277,3 +277,131 @@ func TestJSONFormatterDegraded(t *testing.T) {
 		t.Errorf("degraded=%v retry_after_ms=%d, want true/1500", out.Degraded, out.RetryAfterMS)
 	}
 }
+
+// relocatedResponse is sampleResponse after --local-lines: the first hit was
+// confirmed 28 lines below its indexed place, the second was not found.
+func relocatedResponse() *Response {
+	resp := sampleResponse()
+	resp.Results[0].Stale = true
+	resp.Results[0].LocalLines = &store.LocalLines{Status: store.LocalLinesConfirmed, StartLine: 40, EndLine: 42}
+	resp.Results[1].LocalLines = &store.LocalLines{Status: store.LocalLinesNotFound, Reason: "the indexed lines are not in the local file"}
+	return resp
+}
+
+func TestHumanFormatterLocalLines(t *testing.T) {
+	var buf bytes.Buffer
+	if err := (HumanFormatter{}).Format(&buf, relocatedResponse()); err != nil {
+		t.Fatal(err)
+	}
+	const want = "--- Result 1 (semantic match) ---\n" +
+		"File: src/auth.go:12-14\n" +
+		"Local: src/auth.go:40-42 — location confirmed in the current checkout\n" +
+		"Stale: yes — file changed since indexing; re-read before editing\n" +
+		"Score: 0.912 (rank score)\n" +
+		"  40│ func Login() {\n" +
+		"  41│   // jwt\n" +
+		"  42│ }\n\n" +
+		"--- Result 2 (semantic match) ---\n" +
+		"File: README.md:3-5\n" +
+		"Local: location not confirmed (the indexed lines are not in the local file)\n" +
+		"Score: 0.500 (rank score)\n" +
+		"# Title\nbody\n\n"
+	if got := buf.String(); got != want {
+		t.Errorf("human output mismatch:\n--- got ---\n%q\n--- want ---\n%q", got, want)
+	}
+}
+
+func TestGrepFormatterLocalLines(t *testing.T) {
+	var buf, warnings bytes.Buffer
+	resp := relocatedResponse()
+	resp.Results[0].LocalLines.Preview = resp.Results[0].Content
+	resp.Results[0].Content = "[func] Login\n" + resp.Results[0].Content
+	if err := (GrepFormatter{ProjectPath: "/repo", Warnings: &warnings}).Format(&buf, resp); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != "/repo/src/auth.go:40:func Login() {\n" || !strings.Contains(warnings.String(), "location not confirmed") {
+		t.Fatalf("grep output %q, warnings %q", buf.String(), warnings.String())
+	}
+}
+
+func TestUnknownIndexedLocation(t *testing.T) {
+	var buf bytes.Buffer
+	resp := relocatedResponse()
+	resp.Results = resp.Results[1:]
+	resp.Results[0].StartLine = 0
+	if err := (HumanFormatter{}).Format(&buf, resp); err != nil || !strings.Contains(buf.String(), "README.md (no indexed line)") {
+		t.Errorf("unknown line: %v, %q", err, buf.String())
+	}
+}
+
+func TestJSONFormatterLocalLines(t *testing.T) {
+	var buf bytes.Buffer
+	if err := (JSONFormatter{}).Format(&buf, relocatedResponse()); err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Results []map[string]json.RawMessage `json:"results"`
+	}
+	if err := json.Unmarshal(buf.Bytes(), &out); err != nil {
+		t.Fatalf("output is not valid JSON: %v", err)
+	}
+	if len(out.Results) != 2 {
+		t.Fatalf("results = %d, want 2", len(out.Results))
+	}
+	confirmed, missing := out.Results[0], out.Results[1]
+	// The indexed fields stay as they were; the local fields are added.
+	for key, want := range map[string]string{
+		"start_line": "12", "end_line": "14", "stale": "true",
+		"local_lines": `"confirmed"`, "local_start_line": "40", "local_end_line": "42",
+	} {
+		if got := string(confirmed[key]); got != want {
+			t.Errorf("confirmed hit %s = %s, want %s", key, got, want)
+		}
+	}
+	if _, ok := confirmed["local_lines_reason"]; ok {
+		t.Errorf("a confirmed hit carries no reason: %s", confirmed["local_lines_reason"])
+	}
+	for key, want := range map[string]string{
+		"start_line": "3", "end_line": "5",
+		"local_lines": `"not_found"`, "local_lines_reason": `"the indexed lines are not in the local file"`,
+	} {
+		if got := string(missing[key]); got != want {
+			t.Errorf("unconfirmed hit %s = %s, want %s", key, got, want)
+		}
+	}
+	for _, key := range []string{"local_start_line", "local_end_line"} {
+		if _, ok := missing[key]; ok {
+			t.Errorf("an unconfirmed hit must not carry %s: %s", key, missing[key])
+		}
+	}
+}
+
+func TestJSONFormatterUnrelocatedHasNoLocalFields(t *testing.T) {
+	var buf bytes.Buffer
+	if err := (JSONFormatter{}).Format(&buf, sampleResponse()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "local_") {
+		t.Errorf("hits that were not relocated must add no local fields:\n%s", buf.String())
+	}
+}
+
+func TestLocalLinesPreviewAddresses(t *testing.T) {
+	resp := relocatedResponse()
+	resp.Results[0].Content = " \r\n\treturn x\r\n}"
+	resp.Results[1].Content = "[func] Verify\nfunc Verify() {}"
+	resp.Results[1].StartLine, resp.Results[1].EndLine = 1, 1
+	var human, grep bytes.Buffer
+	if err := (HumanFormatter{}).Format(&human, resp); err != nil {
+		t.Fatal(err)
+	}
+	if err := (GrepFormatter{}).Format(&grep, resp); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(human.String(), "  41│ return x") || !strings.Contains(grep.String(), ":41:return x\n") {
+		t.Errorf("wrong line after leading blank: %q / %q", human.String(), grep.String())
+	}
+	if strings.Contains(human.String(), "│ [func]") || strings.Contains(human.String(), "2│ func Verify") {
+		t.Errorf("numbered unconfirmed AST label: %q", human.String())
+	}
+}

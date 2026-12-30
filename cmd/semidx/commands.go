@@ -406,10 +406,15 @@ func newSearchCmd(d *deps) *cobra.Command {
 		Long: `Search an indexed project with a natural-language query and get ranked
 file:line matches. With no --project, semidx searches the project enclosing the
 current directory, falling back to every indexed project (labeled per project).
-When embeddings are unavailable it transparently falls back to keyword search.`,
+When embeddings are unavailable it transparently falls back to keyword search.
+
+For remote hits, --local-lines checks the same source file in the current Git
+checkout. A local line is confirmed only for a unique, exact block of lines
+in a matching repository. Local file contents stay on this machine.`,
 		Example: `  semidx search --query "where is auth handled"
   semidx search --query "retry with backoff" --top-k 10
   semidx search --project ./my-repo --query "http timeout"
+  semidx search --query "auth" --local-lines   # hits relocated to this checkout
   semidx search --query "auth" --json        # machine-readable output`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			results, err := d.runSearchTargets(cmd, project, query, model, topK, privacy)
@@ -471,10 +476,14 @@ func newSgrepCmd(d *deps) *cobra.Command {
 		Short: "Semantic search with classic grep output (file:line:content)",
 		Long: `Like "search", but prints classic grep-style file:line:content (one line per
 match) so results pipe cleanly into editors and scripts. Paths are absolute so
-they stay correct even when searching across multiple projects.`,
+they stay correct even when searching across multiple projects.
+
+With --local-lines, stdout contains only confirmed matches in the current
+checkout. Unconfirmed hits are reported on stderr. Use --json for all hits
+with their indexed lines and local status.`,
 		Example: `  semidx sgrep --query "database connection pool"
   semidx sgrep --query "TODO" --project ./my-repo
-  semidx sgrep --query "auth middleware" | fzf`,
+  semidx sgrep --query "auth middleware" --local-lines | fzf`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			results, err := d.runSearchTargets(cmd, project, query, model, topK, privacy)
 			if err != nil {
@@ -489,7 +498,7 @@ they stay correct even when searching across multiple projects.`,
 			if len(results) == 1 {
 				resp := results[0].resp
 				path := d.sgrepProjectPath(cmd.Context(), results[0].projectPath, resp.Project.Path)
-				return search.GrepFormatter{ProjectPath: path}.Format(os.Stdout, resp)
+				return search.GrepFormatter{ProjectPath: path, Warnings: os.Stderr}.Format(os.Stdout, resp)
 			}
 			return renderSgrepMulti(results)
 		},
@@ -554,6 +563,7 @@ func addSearchFlags(c *cobra.Command, project, query, model *string, topK *int, 
 	c.Flags().StringVar(model, "model", "", "Override embedding model (default: project model)")
 	c.Flags().BoolVar(privacy, "privacy", false, "Force local-only providers (Ollama)")
 	c.Flags().BoolVar(asJSON, "json", false, "Output results as JSON")
+	c.Flags().Bool("local-lines", false, "Remote search: locate exact matches in this Git checkout without uploading files")
 	c.Flags().Bool("graph", false, "Expand results via dependency graph (Graph-RAG)")
 	c.Flags().Int("graph-depth", 2, "Max BFS depth for graph expansion")
 	_ = c.MarkFlagRequired("query")

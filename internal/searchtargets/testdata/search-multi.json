@@ -1,0 +1,42 @@
+{
+  "projects": [
+    {
+      "project": "a",
+      "model": "m",
+      "fallback": false,
+      "keyword": false,
+      "degraded": false,
+      "retry_after_ms": 0,
+      "took_ms": 1,
+      "results": [
+        {
+          "file": "a.go",
+          "start_line": 2,
+          "end_line": 3,
+          "score": 0.8,
+          "content": "a\nb",
+          "stale": true,
+          "indexed_at": "1970-01-01T00:00:00Z"
+        }
+      ]
+    },
+    {
+      "project": "b",
+      "model": "m",
+      "fallback": true,
+      "keyword": false,
+      "degraded": false,
+      "retry_after_ms": 0,
+      "took_ms": 2,
+      "results": [
+        {
+          "file": "b.go",
+          "start_line": 0,
+          "end_line": 0,
+          "score": 0.7,
+          "content": ""
+        }
+      ]
+    }
+  ]
+}

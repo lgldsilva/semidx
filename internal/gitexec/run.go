@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/lgldsilva/semidx/internal/gitenv"
@@ -38,19 +39,48 @@ func RunStdin(ctx context.Context, dir, input string, args ...string) (stdout, s
 	return stdout, buf.String(), err
 }
 
-func run(ctx context.Context, dir string, stdin io.Reader, stderr *strings.Builder, args ...string) (string, error) {
+// ExcludesFile reads just the effective path in this repository's context,
+// including conditional includes and local overrides. Only this config query
+// sees global/system settings. An absent key uses Git's default ignore file.
+func ExcludesFile(ctx context.Context, dir string) (string, error) {
+	cmd, err := command(ctx, dir, "config", "--null", "--path", "--default", "", "--get", "core.excludesFile")
+	if err != nil {
+		return "", err
+	}
+	// GIT_CONFIG redirects only "git config", not "git check-ignore".
+	cmd.Env = slices.DeleteFunc(cmd.Env, func(kv string) bool { return strings.HasPrefix(kv, "GIT_CONFIG=") })
+	var warnings strings.Builder
+	cmd.Stderr = &warnings
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	path, ok := strings.CutSuffix(string(out), "\x00")
+	if !ok || warnings.Len() != 0 {
+		return "", fmt.Errorf("could not determine Git exclusions")
+	}
+	return path, nil
+}
+
+func command(ctx context.Context, dir string, args ...string) (*exec.Cmd, error) {
 	if strings.Contains(dir, "..") || strings.HasPrefix(dir, "-") || strings.HasPrefix(dir, "~") {
-		return "", fmt.Errorf("unsafe git directory: %q", dir)
+		return nil, fmt.Errorf("unsafe git directory: %q", dir)
 	}
 	fullArgs := append([]string{"git", "-C", dir}, args...)
 	cmd := exec.CommandContext(ctx, "git")
 	cmd.Args = fullArgs
+	// Never let repository locations inherited from a hook override -C.
+	cmd.Env = gitenv.Clean(cmd.Environ())
+	return cmd, nil
+}
+
+func run(ctx context.Context, dir string, stdin io.Reader, stderr *strings.Builder, args ...string) (string, error) {
+	cmd, err := command(ctx, dir, args...)
+	if err != nil {
+		return "", err
+	}
 	cmd.Stdin = stdin
-	// Strip any inherited GIT_DIR/GIT_WORK_TREE so `git -C dir` resolves the repo
-	// from dir (not an ambient repo leaked by a hook or bare-repo worktree).
-	// os.DevNull is "/dev/null" on Unix and "NUL" on Windows, so hermetic config
-	// works cross-platform.
-	cmd.Env = append(gitenv.Clean(cmd.Environ()), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull)
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull)
 	if stderr != nil { // else Output keeps it in the ExitError
 		cmd.Stderr = stderr
 		cmd.Env = append(cmd.Env, "LC_ALL=C")

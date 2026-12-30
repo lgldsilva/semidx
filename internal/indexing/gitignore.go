@@ -28,19 +28,33 @@ func gitIgnoredPaths(projectPath string, relPaths []string) (map[string]bool, er
 	for i, rel := range relPaths {
 		paths[i] = filepath.ToSlash(rel)
 	}
-	ignored, err := ignoredIn(projectPath, paths)
+	ignored, err := ignoredIn(projectPath, paths, false)
 	if err != nil && !insideGitRepo(projectPath) {
 		return nil, nil
 	}
 	return ignored, err
 }
 
+// GitIgnoredIn checks local reads against both repository and user exclusions.
+// An error means even an empty result is inconclusive.
+func GitIgnoredIn(dir string, paths []string) (map[string]bool, error) {
+	return ignoredIn(dir, paths, true)
+}
+
 // ignoredIn is checkIgnore for a tree that may hold other repositories. Git
 // refuses to judge the files of a submodule from outside, so only the submodule
 // decides about them. A clone that merely sits in the tree obeys the outer rules
 // and also its own, which git does not read from outside (.git/info/exclude).
-func ignoredIn(dir string, paths []string) (map[string]bool, error) {
-	ignored, err := checkIgnore(dir, paths)
+func ignoredIn(dir string, paths []string, userExcludes bool) (map[string]bool, error) {
+	var excludes string
+	if userExcludes {
+		var err error
+		excludes, err = gitexec.ExcludesFile(context.Background(), dir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	ignored, err := checkIgnore(dir, paths, excludes)
 	var links map[string]bool
 	if errors.Is(err, errInSubmodule) {
 		var linksErr error
@@ -51,10 +65,10 @@ func ignoredIn(dir string, paths []string) (map[string]bool, error) {
 		if len(outer) == len(paths) {
 			return nil, err // git refused for a submodule it does not list: no progress
 		}
-		ignored, err = checkIgnore(dir, outer)
+		ignored, err = checkIgnore(dir, outer, excludes)
 	}
 	for repo, files := range byNestedRepo(dir, links, paths, ignored) {
-		found, repoErr := ignoredIn(filepath.Join(dir, filepath.FromSlash(repo)), files)
+		found, repoErr := ignoredIn(filepath.Join(dir, filepath.FromSlash(repo)), files, userExcludes)
 		err = errors.Join(err, repoErr)
 		for rel := range found {
 			ignored[path.Join(repo, rel)] = true
@@ -128,9 +142,12 @@ func submodules(dir string) (map[string]bool, error) {
 }
 
 // checkIgnore asks git, run in dir, which of the slash paths it ignores.
-func checkIgnore(dir string, paths []string) (map[string]bool, error) {
-	out, warnings, err := gitexec.RunStdin(context.Background(), dir,
-		strings.Join(paths, "\x00"), "check-ignore", "-z", "--stdin")
+func checkIgnore(dir string, paths []string, excludes string) (map[string]bool, error) {
+	args := []string{"check-ignore", "-z", "--stdin"}
+	if excludes != "" {
+		args = append([]string{"-c", "core.excludesFile=" + excludes}, args...)
+	}
+	out, warnings, err := gitexec.RunStdin(context.Background(), dir, strings.Join(paths, "\x00"), args...)
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && exit.ExitCode() == 1 { // 1 = nothing is ignored
 		err = nil

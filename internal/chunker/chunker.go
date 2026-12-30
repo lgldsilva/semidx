@@ -109,10 +109,10 @@ func ShouldIndex(path string) bool {
 	return knownBaseNames[base]
 }
 
-// isCodeFile reports whether the file should use the code-chunking strategy
+// IsCodeFile reports whether the file should use the code-chunking strategy
 // (blank-line-aware) versus prose-chunking (sliding window). It checks extension
 // first, then name-based files.
-func isCodeFile(path string) bool {
+func IsCodeFile(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext != "" {
 		return codeExts[ext]
@@ -139,7 +139,7 @@ func dropEmpty(chunks []Chunk) []Chunk {
 }
 
 func chunkFile(path string, content []byte, maxChars int) []Chunk {
-	if isCodeFile(path) {
+	if IsCodeFile(path) {
 		// Prefer symbol/AST-aware chunking when analyzer grammars are available.
 		// Fallback keeps previous blank-line behavior for unsupported languages.
 		if astChunks := ChunkFileAST(path, content, maxChars); len(astChunks) > 0 {
