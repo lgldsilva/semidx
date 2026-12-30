@@ -6,6 +6,7 @@ import { Button } from '../../components/Button'
 import { Card } from '../../components/Card'
 import { Code, Snippet } from '../../components/Snippet'
 import { cx } from '../../lib/cx'
+import { hitLocation } from './contextMarkdown'
 
 function fileHref(project: string, path: string, line?: number) {
   const q = new URLSearchParams({ tab: 'files', path })
@@ -94,7 +95,7 @@ function SelectHitCheckbox({
 function SearchHitCard({ hit, project, rank, index, selection }: SearchHitCardProps) {
   const [copied, setCopied] = useState('')
   const pathLabel = `${hit.path}:${hit.start_line}`
-  const location = `${pathLabel}${hit.end_line !== hit.start_line ? `-${hit.end_line}` : ''}`
+  const location = hitLocation(hit)
 
   function copyPath() {
     void navigator.clipboard.writeText(pathLabel).then(() => {

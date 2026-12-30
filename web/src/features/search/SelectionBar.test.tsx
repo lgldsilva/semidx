@@ -23,10 +23,11 @@ const B: SearchHit = {
 }
 const HITS = [A, B]
 const QUERY = 'where is the search service?'
+const REFERENCES = contextMarkdown(HITS)
+const SNIPPETS = contextMarkdown(HITS, { includeContent: true })
 
-/** jsdom has no navigator.clipboard, which is the insecure-context case. */
 function mockClipboard(impl?: () => Promise<void>) {
-  const writeText = vi.fn(impl ?? (() => Promise.resolve()))
+  const writeText = vi.fn<(text: string) => Promise<void>>(impl ?? (() => Promise.resolve()))
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
   return writeText
 }
@@ -35,6 +36,10 @@ function renderBar(props: Partial<Parameters<typeof SelectionBar>[0]> = {}) {
   const onClear = vi.fn()
   const view = render(<SelectionBar hits={HITS} query={QUERY} onClear={onClear} {...props} />)
   return { ...view, onClear }
+}
+
+function preview() {
+  return screen.getByRole('textbox', { name: 'Preview' }) as HTMLTextAreaElement
 }
 
 afterEach(() => {
@@ -47,76 +52,130 @@ describe('SelectionBar', () => {
     const writeText = mockClipboard()
     renderBar()
     expect(screen.getByText('2 selected')).toBeInTheDocument()
-    const preview = screen.getByRole('textbox', { name: 'Preview (references only)' })
-    expect(preview).toHaveValue(contextMarkdown(HITS))
-    expect(preview).toHaveAttribute('readonly')
-    expect(preview).not.toHaveValue(expect.stringContaining('func Search()'))
-    expect(preview).not.toHaveValue(expect.stringContaining('Query:'))
+    expect(preview().value).toBe(REFERENCES)
+    expect(preview().value).not.toContain('func Search()')
+    expect(preview().value).not.toContain('Query:')
+    expect(preview()).toHaveAttribute('readonly')
+    expect(screen.getByRole('radio', { name: 'References' })).toBeChecked()
     expect(writeText).not.toHaveBeenCalled()
   })
 
   it('adds the query to the preview only when asked', () => {
     renderBar()
     fireEvent.click(screen.getByLabelText('Include query'))
-    expect(screen.getByRole('textbox', { name: /Preview/ })).toHaveValue(
-      contextMarkdown(HITS, { query: QUERY }),
-    )
+    expect(preview().value).toBe(contextMarkdown(HITS, { query: QUERY }))
   })
 
   it('disables "Include query" when there is no query to include', () => {
     renderBar({ query: '' })
     expect(screen.getByLabelText('Include query')).toBeDisabled()
-    expect(screen.getByRole('textbox')).not.toHaveValue(expect.stringContaining('Query:'))
+    expect(preview().value).not.toContain('Query:')
   })
 
-  it('copies references and confirms', async () => {
+  it('shows snippets in the preview only after the format is chosen', () => {
+    renderBar({ fallbackProject: 'demo' })
+    expect(preview().value).not.toContain('package other')
+    fireEvent.click(screen.getByRole('radio', { name: 'With snippets' }))
+    expect(screen.getByRole('radio', { name: 'With snippets' })).toBeChecked()
+    expect(preview().value).toBe(
+      contextMarkdown(HITS, { includeContent: true, fallbackProject: 'demo' }),
+    )
+    expect(preview().value).toContain('> Stale: the file changed after indexing')
+  })
+
+  it('copies exactly the text shown in the preview, in either format', async () => {
     const writeText = mockClipboard()
     renderBar()
-    fireEvent.click(screen.getByRole('button', { name: 'Copy references' }))
+    const shownRefs = preview().value
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Copied'))
     expect(writeText).toHaveBeenCalledTimes(1)
-    expect(writeText).toHaveBeenCalledWith(contextMarkdown(HITS))
-    expect(screen.getByRole('textbox', { name: /Preview/ })).toHaveValue(contextMarkdown(HITS))
-  })
+    expect(writeText.mock.calls[0][0]).toBe(shownRefs)
 
-  it('copies with snippets, switches the preview, and carries the stale warning', async () => {
-    const writeText = mockClipboard()
-    renderBar({ fallbackProject: 'demo' })
-    fireEvent.click(screen.getByRole('button', { name: 'Copy with snippets' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'With snippets' }))
+    const shownSnippets = preview().value
+    expect(shownSnippets).toContain('```go\nfunc Search() {}')
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Copied'))
-    const expected = contextMarkdown(HITS, { includeContent: true, fallbackProject: 'demo' })
-    expect(writeText).toHaveBeenCalledWith(expected)
-    expect(expected).toContain('> Stale: the file changed after indexing')
-    expect(screen.getByRole('textbox', { name: 'Preview (with snippets)' })).toHaveValue(expected)
+    expect(writeText.mock.calls[1][0]).toBe(shownSnippets)
+    expect(preview().value).toBe(shownSnippets)
   })
 
   it('reports a missing clipboard API instead of throwing', async () => {
     renderBar()
-    fireEvent.click(screen.getByRole('button', { name: 'Copy references' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Copy failed'))
     expect(screen.getByRole('status')).toHaveTextContent(
       'Select the preview text and copy it manually.',
     )
-    expect(screen.getByRole('textbox')).toHaveValue(contextMarkdown(HITS))
+    expect(preview().value).toBe(REFERENCES)
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeEnabled()
   })
 
   it('reports a denied clipboard permission', async () => {
     mockClipboard(() => Promise.reject(new DOMException('denied', 'NotAllowedError')))
     renderBar()
-    fireEvent.click(screen.getByRole('button', { name: 'Copy with snippets' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'With snippets' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Copy failed'))
-    expect(screen.getByRole('textbox', { name: /Preview/ })).toHaveValue(
-      contextMarkdown(HITS, { includeContent: true }),
+    expect(preview().value).toBe(SNIPPETS)
+  })
+
+  it('locks copy and format while a write is pending, so replies cannot cross', async () => {
+    let rejectFirst!: (reason: unknown) => void
+    let resolveSecond!: () => void
+    const writeText = mockClipboard(
+      () => new Promise<void>((_, reject) => (rejectFirst = reject)),
     )
+    renderBar()
+    const copy = screen.getByRole('button', { name: 'Copy' })
+    fireEvent.click(copy)
+    expect(copy).toBeDisabled()
+    expect(screen.getByRole('radio', { name: 'With snippets' })).toBeDisabled()
+    // jsdom delivers synthetic clicks to disabled controls; a real browser does
+    // not, so the disabled attribute is the guarantee for the format radios.
+    fireEvent.click(copy)
+    expect(writeText).toHaveBeenCalledTimes(1)
+    expect(preview().value).toBe(REFERENCES)
+
+    // Only one write can be in flight: a late reply always belongs to the latest attempt.
+    writeText.mockImplementationOnce(() => new Promise<void>((resolve) => (resolveSecond = resolve)))
+    rejectFirst(new DOMException('denied', 'NotAllowedError'))
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Copy failed'))
+    expect(copy).toBeEnabled()
+    fireEvent.click(copy)
+    expect(copy).toBeDisabled()
+    resolveSecond()
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Copied'))
+  })
+
+  it('keeps a pending write locked across clearing and reselecting hits', async () => {
+    let finish!: () => void
+    const write = mockClipboard(() => new Promise(resolve => { finish = resolve }))
+    const { rerender, onClear } = renderBar()
+    fireEvent.click(screen.getByLabelText('Include query'))
+    fireEvent.click(screen.getByLabelText('With snippets'))
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+    rerender(<SelectionBar hits={[]} query={QUERY} onClear={onClear} />)
+    expect(screen.queryByLabelText('Preview')).not.toBeInTheDocument()
+    rerender(<SelectionBar hits={[B]} query="new" onClear={onClear} />)
+    expect(preview().value).toBe(contextMarkdown([B]))
+    const copy = screen.getByRole('button', { name: /^Copy/ })
+    expect(copy).toBeDisabled()
+    fireEvent.click(copy)
+    expect(write).toHaveBeenCalledTimes(1)
+    finish()
+    await waitFor(() => expect(copy).toBeEnabled())
+    expect(screen.getByRole('status')).toBeEmptyDOMElement()
   })
 
   it('hides the verdict once the text changes and clears through the parent', async () => {
     const writeText = mockClipboard()
     const { onClear } = renderBar()
-    fireEvent.click(screen.getByRole('button', { name: 'Copy references' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Copied'))
     fireEvent.click(screen.getByLabelText('Include query'))
-    expect(screen.getByRole('status')).toHaveTextContent('')
+    expect(screen.getByRole('status')).toBeEmptyDOMElement()
     fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }))
     expect(onClear).toHaveBeenCalledTimes(1)
     expect(writeText).toHaveBeenCalledTimes(1)

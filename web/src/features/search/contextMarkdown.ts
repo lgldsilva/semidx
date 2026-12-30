@@ -64,7 +64,9 @@ function isLine(value: unknown): value is number {
 }
 
 function longestBacktickRun(text: string): number {
-  return Math.max(0, ...(text.match(/`+/g) ?? []).map((run) => run.length))
+  let longest = 0
+  for (const [run] of text.matchAll(/`+/g)) longest = Math.max(longest, run.length)
+  return longest
 }
 
 /** `path:start-end`, `path:start`, or just `path` when no usable line exists. */
@@ -76,8 +78,14 @@ export function hitLocation(hit: Pick<ContextHit, 'path' | 'start_line' | 'end_l
   return `${hit.path}:${hit.start_line}`
 }
 
+/** Metadata (path, project, query) must stay on one Markdown line. */
+function meta(text: string): string {
+  return text.replace(/\r\n?|\n/g, '\\n')
+}
+
 /** Inline code that survives backticks in the text (CommonMark: longer delimiter, padded). */
-function inlineCode(text: string): string {
+function inlineCode(rawText: string): string {
+  const text = meta(rawText)
   if (!text.includes('`')) return `\`${text}\``
   const delim = '`'.repeat(longestBacktickRun(text) + 1)
   return `${delim} ${text} ${delim}`
@@ -85,21 +93,24 @@ function inlineCode(text: string): string {
 
 function projectSuffix(hit: ContextHit, fallback?: string): string {
   const project = hit.project || fallback
-  return project ? ` (${project})` : ''
+  if (!project) return ' (project unavailable)'
+  const label = /^[a-zA-Z0-9./-]+$/.test(project) ? project : inlineCode(project)
+  return ` (${label})`
 }
 
 function languageHint(path: string): string {
   const name = path.slice(path.lastIndexOf('/') + 1)
   const dot = name.lastIndexOf('.')
-  return dot > 0 ? (LANG[name.slice(dot + 1).toLowerCase()] ?? '') : ''
+  const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : ''
+  return Object.hasOwn(LANG, ext) ? LANG[ext] : ''
 }
 
 /** Snippet block: heading, optional stale warning, then the content in a safe fence. */
 function contentBlock(hit: ContextHit, fallback?: string): string {
   const lines = [`### ${inlineCode(hitLocation(hit))}${projectSuffix(hit, fallback)}`, '']
   if (hit.stale) lines.push(`> Stale: ${STALE_NOTE}.`, '')
-  const body = (hit.content ?? '').replace(/\r\n?/g, '\n').replace(/\s+$/, '')
-  if (!body) {
+  const body = (hit.content ?? '').replace(/\r\n?/g, '\n').replace(/\n$/, '')
+  if (!body.trim()) {
     lines.push('(no snippet available)', '')
   } else {
     // A fence with more backticks than any run inside keeps Markdown blocks literal.
@@ -117,7 +128,7 @@ export function contextMarkdown(hits: readonly ContextHit[], opts: ContextOption
   if (hits.length === 0) return ''
   const head = ['## Search context', '']
   const query = opts.query?.trim()
-  if (query) head.push(`Query: ${query}`, '')
+  if (query) head.push(`Query: ${inlineCode(query)}`, '')
   if (!opts.includeContent) {
     const items = hits.map((hit) => {
       const stale = hit.stale ? ` — stale: ${STALE_NOTE}` : ''

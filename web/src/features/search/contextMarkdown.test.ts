@@ -48,17 +48,61 @@ describe('contextMarkdown', () => {
 
   it('includes the query only when one is given', () => {
     expect(contextMarkdown([DOC], { query: 'where is auth handled?' })).toBe(
-      ['## Search context', '', 'Query: where is auth handled?', '', '- `docs/architecture.md:118` (semidx)'].join('\n'),
+      ['## Search context', '', 'Query: `where is auth handled?`', '', '- `docs/architecture.md:118` (semidx)'].join('\n'),
     )
     expect(contextMarkdown([DOC], { query: '   ' })).not.toContain('Query:')
   })
 
-  it('never invents a project: falls back to the searched project, else omits it', () => {
+  it('keeps a query from introducing Markdown structure', () => {
+    const out = contextMarkdown([DOC], { query: '\n# fake heading\n\n- fake item `x`' })
+    expect(out.split('\n')).toEqual([
+      '## Search context',
+      '',
+      'Query: `` # fake heading\\n\\n- fake item `x` ``',
+      '',
+      '- `docs/architecture.md:118` (semidx)',
+    ])
+  })
+
+  it('keeps line breaks in path and project from creating new Markdown lines', () => {
+    const hit: SearchHit = {
+      project: 'proj\n\n# fake project',
+      path: 'dir/draft\n\n# fake heading\n\nx.md',
+      start_line: 3,
+      end_line: 4,
+      score: 0.5,
+      content: 'alpha code',
+    }
+    for (const out of [contextMarkdown([hit]), contextMarkdown([hit], { includeContent: true })]) {
+      expect(out.split('\n').filter((line) => line.startsWith('# '))).toEqual([])
+      expect(out).toContain(
+        '`dir/draft\\n\\n# fake heading\\n\\nx.md:3-4` (`proj\\n\\n# fake project`)',
+      )
+    }
+    expect(contextMarkdown([hit], { includeContent: true })).toContain(
+      '### `dir/draft\\n\\n# fake heading\\n\\nx.md:3-4`',
+    )
+  })
+
+  it('never invents a project: falls back to the searched project, else reports it missing', () => {
     const hit: SearchHit = { ...DOC, project: undefined }
     expect(contextMarkdown([hit], { fallbackProject: 'demo' })).toBe(
       ['## Search context', '', '- `docs/architecture.md:118` (demo)'].join('\n'),
     )
-    expect(contextMarkdown([hit])).toBe(['## Search context', '', '- `docs/architecture.md:118`'].join('\n'))
+    expect(contextMarkdown([hit])).toBe(['## Search context', '', '- `docs/architecture.md:118` (project unavailable)'].join('\n'))
+  })
+
+  it('treats project names as literal text in both formats', () => {
+    expect(contextMarkdown([{ ...DOC, project: '__app__' }])).toContain('(`__app__`)')
+    const hit = { ...DOC, project: '[draft](file) `v2`' }
+    for (const includeContent of [false, true]) {
+      expect(contextMarkdown([hit], { includeContent })).toContain('(`` [draft](file) `v2` ``)')
+    }
+  })
+
+  it('preserves significant trailing spaces and ignores inherited property names as language hints', () => {
+    const hit = { ...DOC, path: 'test.constructor', content: 'text  \r\n' }
+    expect(contextMarkdown([hit], { includeContent: true })).toContain('\n```\ntext  \n```')
   })
 
   it('keeps same-basename files from different projects apart', () => {
@@ -112,7 +156,7 @@ describe('contextMarkdown', () => {
       content: 'Example:\n\n```go\nfunc main() {}\n```\n',
     }
     expect(contextMarkdown([md], { includeContent: true })).toBe(
-      '## Search context\n\n### `README.md:3-9`\n\n````markdown\nExample:\n\n```go\nfunc main() {}\n```\n````',
+      '## Search context\n\n### `README.md:3-9` (project unavailable)\n\n````markdown\nExample:\n\n```go\nfunc main() {}\n```\n````',
     )
 
     const deeper: SearchHit = { ...md, content: '````raw\n```\n````\n' }
@@ -146,7 +190,7 @@ describe('contextMarkdown', () => {
       content: 'plain text\n',
     }
     expect(contextMarkdown([odd])).toBe(
-      '## Search context\n\n- `` docs/notes `draft` (final).txt:1-2 `` (proj (x))',
+      '## Search context\n\n- `` docs/notes `draft` (final).txt:1-2 `` (`proj (x)`)',
     )
     expect(contextMarkdown([odd], { includeContent: true })).toContain('\n```\nplain text\n```')
   })

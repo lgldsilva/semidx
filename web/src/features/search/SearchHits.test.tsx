@@ -82,6 +82,17 @@ describe('SearchHits selection', () => {
     expect(onToggle).toHaveBeenCalledWith(1, false)
   })
 
+  it('does not display invalid line numbers in the checkbox or reference', () => {
+    const hit = { ...hits[0], start_line: 0, end_line: 0 }
+    render(
+      <MemoryRouter>
+        <SearchHits results={[hit]} selection={{ ids: new Set(), onToggle: vi.fn() }} />
+      </MemoryRouter>,
+    )
+    expect(screen.getByRole('checkbox')).toHaveAccessibleName('Select internal/search/service.go (alpha) for copying')
+    expect(screen.queryByText(/service.go:0/)).not.toBeInTheDocument()
+  })
+
   it('falls back to the searched project in the label when the hit carries none', () => {
     const hit = { path: 'docs/architecture.md', start_line: 118, end_line: 118, score: 0.5, content: '' }
     render(

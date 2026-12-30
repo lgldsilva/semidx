@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api, type SearchHit, type SearchResponse } from '../api'
@@ -165,7 +165,7 @@ describe('SearchPage selection and copy', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: ALPHA }))
     fireEvent.click(screen.getByRole('checkbox', { name: BETA }))
     expect(screen.getByText('2 selected')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Copy references' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Copied'))
     expect(writeText).toHaveBeenCalledTimes(1)
     expect(writeText).toHaveBeenCalledWith(contextMarkdown([HITS[0], HITS[1]]))
@@ -207,27 +207,88 @@ describe('SearchPage selection and copy', () => {
     expect(screen.queryByRole('region', { name: 'Selected results' })).not.toBeInTheDocument()
   })
 
-  it('works from the keyboard and keeps a manual copy path when the clipboard is blocked', async () => {
-    mockClipboard()
+  it('keeps the resolved project and submitted query for links, preview and copy while editing', async () => {
+    const write = mockClipboard()
+    const spy = mockSearch({ resolved_project: 'alpha', results: [HITS[2]] })
+    vi.mocked(api.projects).mockResolvedValue(['alias', 'beta'].map(name => ({ name, model: '', status: '' })))
+    render(
+      <MemoryRouter initialEntries={['/search?q=original&project=alias']}>
+        <SearchPage />
+      </MemoryRouter>,
+    )
+    fireEvent.click(await screen.findByRole('checkbox', { name: /Select docs/ }))
+    fireEvent.click(screen.getByLabelText('Include query'))
+    fireEvent.change(screen.getByRole('combobox'), { target: { value: 'beta' } })
+    fireEvent.change(screen.getByLabelText('Query'), { target: { value: 'draft' } })
+    const expected = contextMarkdown([HITS[2]], { fallbackProject: 'alpha', query: 'original' })
+    expect(screen.getByLabelText('Preview')).toHaveValue(expected)
+    expect(screen.getByRole('checkbox', { name: /Select docs.*alpha/ })).toBeChecked()
+    for (const link of screen.getAllByRole('link')) {
+      expect(link.getAttribute('href')).toMatch(/^\/projects\/alpha\?/)
+    }
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+    await screen.findByText('Copied')
+    expect(write).toHaveBeenCalledWith(expected)
+    expect(spy).toHaveBeenCalledTimes(1)
+  })
+
+  function renderWithNavigation() {
+    function Driver() {
+      const navigate = useNavigate()
+      return <>
+        <SearchPage />
+        <button onClick={() => navigate('/search')}>Remove query</button>
+        <button onClick={() => navigate('/search?q=first&project=beta')}>Change project</button>
+      </>
+    }
+    render(<MemoryRouter initialEntries={['/search?q=first&project=alpha']}><Driver /></MemoryRouter>)
+  }
+
+  it.each(['Remove query', 'Change project', 'Change query'])(
+    'discards selection immediately on %s, even before a response',
+    async (action) => {
+      const spy = mockSearch({ results: [HITS[0]] })
+      renderWithNavigation()
+      fireEvent.click(await screen.findByRole('checkbox', { name: ALPHA }))
+      fireEvent.click(screen.getByLabelText('Include query'))
+      let reject!: (reason: Error) => void
+      spy.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail }))
+      if (action === 'Change query') await search('second')
+      else fireEvent.click(screen.getByText(action))
+      expect(screen.queryByLabelText('Preview')).not.toBeInTheDocument()
+      expect(screen.queryByRole('checkbox', { name: ALPHA })).not.toBeInTheDocument()
+      if (action === 'Remove query') {
+        expect(spy).toHaveBeenCalledTimes(1)
+      } else {
+        expect(screen.getByText('Searching…')).toBeDisabled()
+        reject(new Error('failed'))
+        await screen.findByText('search failed')
+        expect(screen.queryByLabelText('Preview')).not.toBeInTheDocument()
+        expect(screen.queryByText('No matches')).not.toBeInTheDocument()
+      }
+    },
+  )
+
+  it('ignores a late response after selecting results from the next project', async () => {
+    let finish!: (response: SearchResponse) => void
+    mockSearch({ results: [HITS[1]] }).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    renderWithNavigation()
+    fireEvent.click(screen.getByText('Change project'))
+    fireEvent.click(await screen.findByRole('checkbox', { name: BETA }))
+    await act(async () => finish({ results: [HITS[0]], fallback: false }))
+    expect(screen.getByRole('checkbox', { name: BETA })).toBeChecked()
+    expect(screen.getByLabelText('Preview')).toHaveValue(contextMarkdown([HITS[1]]))
+  })
+
+  it('keeps a manual copy path when the clipboard is blocked', async () => {
     mockSearch({ results: HITS })
     renderSearch()
     await search('search service')
-    // Space on a focused checkbox arrives as a click.
-    const box = await screen.findByRole('checkbox', { name: ALPHA })
-    box.focus()
-    expect(box).toHaveFocus()
-    fireEvent.click(box)
-    const copy = screen.getByRole('button', { name: 'Copy references' })
-    copy.focus()
-    expect(copy).toHaveFocus()
-    fireEvent.click(copy)
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Copied'))
-
-    // Blocked clipboard: an explanation, and the preview to copy by hand.
-    Reflect.deleteProperty(navigator, 'clipboard')
-    fireEvent.click(screen.getByRole('button', { name: 'Copy with snippets' }))
+    fireEvent.click(await screen.findByRole('checkbox', { name: ALPHA }))
+    fireEvent.click(screen.getByRole('radio', { name: 'With snippets' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Copy failed'))
-    const preview = screen.getByRole('textbox', { name: /Preview/ })
+    const preview = screen.getByRole('textbox', { name: 'Preview' })
     expect(preview).toHaveAttribute('readonly')
     expect(preview).toHaveValue(contextMarkdown([HITS[0]], { includeContent: true }))
     preview.focus()
