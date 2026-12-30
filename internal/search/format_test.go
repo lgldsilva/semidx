@@ -314,8 +314,8 @@ func TestHumanFormatterLocalLines(t *testing.T) {
 func TestGrepFormatterLocalLines(t *testing.T) {
 	var buf, warnings bytes.Buffer
 	resp := relocatedResponse()
+	resp.Results[0].LocalLines.Preview = resp.Results[0].Content
 	resp.Results[0].Content = "[func] Login\n" + resp.Results[0].Content
-	resp.Results[0].LocalLines.SkipHeader = true
 	if err := (GrepFormatter{ProjectPath: "/repo", Warnings: &warnings}).Format(&buf, resp); err != nil {
 		t.Fatal(err)
 	}

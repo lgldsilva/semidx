@@ -2,6 +2,7 @@ package searchtargets
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -29,15 +30,19 @@ func TestRenderSearchJSONSingleProject(t *testing.T) {
 func TestRenderSearchJSONMultiProject(t *testing.T) {
 	var buf bytes.Buffer
 	err := RenderSearchJSON(&buf, []NamedResult{
-		{Name: "a", Resp: &search.Response{Model: "m", Results: []store.SearchResult{{FilePath: "a.go", Score: 0.8}}}},
+		{Name: "a", Resp: &search.Response{Model: "m", Results: []store.SearchResult{{FilePath: "a.go", StartLine: 2, EndLine: 3, Content: "a\nb", Stale: true, IndexedAt: time.Unix(0, 0), Score: 0.8}}}},
 		{Name: "b", Resp: &search.Response{Model: "m", Fallback: true, Results: []store.SearchResult{{FilePath: "b.go", Score: 0.7}}}},
 	}, []time.Duration{time.Millisecond, 2 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := buf.String()
-	if !strings.Contains(body, `"projects"`) || !strings.Contains(body, `"project": "a"`) || !strings.Contains(body, `"fallback": true`) {
-		t.Fatalf("multi = %s", body)
+	// Golden generated with the pre-local-lines renderer (26eaaed3).
+	want, err := os.ReadFile("testdata/search-multi.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf.Bytes(), want) {
+		t.Fatalf("multi-project JSON changed:\n%s", buf.String())
 	}
 }
 
@@ -67,20 +72,5 @@ func TestRenderSearchJSONMultiProjectLocalLines(t *testing.T) {
 	}
 	if strings.Count(body, "local_start_line") != 1 {
 		t.Errorf("only the confirmed hit carries a local line:\n%s", body)
-	}
-}
-
-// TestRenderSearchJSONWithoutLocalFields: rows of hits that were not relocated
-// are byte-for-byte what they were before --local-lines existed.
-func TestRenderSearchJSONWithoutLocalFields(t *testing.T) {
-	var buf bytes.Buffer
-	err := RenderSearchJSON(&buf, []NamedResult{
-		{Name: "a", Resp: &search.Response{Model: "m", Results: []store.SearchResult{{FilePath: "a.go", Score: 0.8}}}},
-	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(buf.String(), "local_") {
-		t.Errorf("unrelocated hits must add no local fields:\n%s", buf.String())
 	}
 }

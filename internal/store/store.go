@@ -145,11 +145,11 @@ const (
 // LocalLines is embedded in CLI JSON only when --local-lines is requested.
 // Only a confirmed match has a 1-based local range.
 type LocalLines struct {
-	Status     LocalLinesStatus `json:"local_lines"`
-	StartLine  int              `json:"local_start_line,omitempty"`
-	EndLine    int              `json:"local_end_line,omitempty"`
-	Reason     string           `json:"local_lines_reason,omitempty"`
-	SkipHeader bool             `json:"-"` // synthetic AST label, not a source line
+	Status    LocalLinesStatus `json:"local_lines"`
+	StartLine int              `json:"local_start_line,omitempty"`
+	EndLine   int              `json:"local_end_line,omitempty"`
+	Reason    string           `json:"local_lines_reason,omitempty"`
+	Preview   string           `json:"-"` // indexed block with one line per source line
 }
 
 // FileHashInfo is one row from the files table used for freshness checks.

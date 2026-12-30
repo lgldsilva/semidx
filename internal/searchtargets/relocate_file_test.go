@@ -12,6 +12,7 @@ import (
 
 func TestReadLocalFile(t *testing.T) {
 	root := t.TempDir()
+	gitInit(t, root)
 	writeFile(t, filepath.Join(root, "cmd", "auth.go"), fn)
 	writeFile(t, filepath.Join(root, "bin.go"), "a\x00b")
 	writeFile(t, filepath.Join(root, "big.go"), fn+strings.Repeat(" ", maxRelocateFileBytes))
@@ -40,7 +41,7 @@ func TestReadSourceRechecksOpenedFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if file, reason := readSource(f, info); file != "" || reason == "" {
+	if file, reason := readSource(f, info, filepath.Dir(f.Name()), filepath.Base(f.Name())); file != "" || reason == "" {
 		t.Fatal("accepted a different file")
 	}
 }
@@ -58,7 +59,7 @@ func TestReadSourceLimitAfterGrowth(t *testing.T) {
 	if err := f.Truncate(maxRelocateFileBytes + 1); err != nil {
 		t.Fatal(err)
 	}
-	if data, reason := readSource(f, info); data != "" || !strings.Contains(reason, "larger") {
+	if data, reason := readSource(f, info, filepath.Dir(f.Name()), filepath.Base(f.Name())); data != "" || !strings.Contains(reason, "larger") {
 		t.Fatalf("unexpected reason %q", reason)
 	}
 }
@@ -95,7 +96,7 @@ func TestCRLFSymbol(t *testing.T) {
 		t.Fatalf("expected a single symbol, got %+v", chunks)
 	}
 	hit := &store.SearchResult{Content: chunks[0].Content, StartLine: chunks[0].StartLine, EndLine: chunks[0].EndLine}
-	if got := locateInFile(hit, boundedLines(source)); got.StartLine != 1 || got.EndLine != 6 || !got.SkipHeader {
+	if got := locateInFile(hit, boundedLines(source)); got.StartLine != 1 || got.EndLine != 6 || got.Preview != fn {
 		t.Fatalf("CRLF symbol %q: %+v", hit.Content, got)
 	}
 }

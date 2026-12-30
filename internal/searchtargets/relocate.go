@@ -91,9 +91,7 @@ func sameRepository(gi gitmeta.Info, p *store.Project) bool {
 	if strings.HasPrefix(p.Identity, "remote:") && p.Identity != gi.Identity {
 		return false
 	}
-	if p.GitURL == "" {
-		return p.Identity == "remote:"+origin
-	}
+	// Identity alone has lost path case and cannot prove the origin.
 	return originKey(p.GitURL) == origin
 }
 
@@ -126,30 +124,82 @@ func locateInFile(hit *store.SearchResult, file string) *store.LocalLines {
 	if hit.StartLine < 1 || hit.EndLine < hit.StartLine {
 		return unavailable("no indexed line range")
 	}
-	block := strings.TrimSuffix(strings.ReplaceAll(hit.Content, "\r\n", "\n"), "\n")
 	height := hit.EndLine - hit.StartLine + 1
-	header, body, _ := strings.Cut(block, "\n")
-	skip := strings.Count(block, "\n") == height && astHeader.MatchString(header)
-	if skip {
-		// ChunkFileAST splits on LF, leaving the last CR of a CRLF symbol.
-		block = strings.TrimSuffix(body, "\r")
-	}
-	if strings.Count(block, "\n")+1 != height || strings.TrimSpace(block) == "" {
+	block, exact := indexedBlock(hit.Content, height)
+	if block == "" {
 		return unavailable("incomplete indexed block")
 	}
-
-	// Include both line boundaries. Resume one byte after the first match
-	// to catch overlapping runs too (e.g. two identical lines out of three).
-	needle := "\n" + block + "\n"
-	pos := strings.Index(file, needle)
+	pos := findBlock(file, block, exact)
 	if pos < 0 {
 		return &store.LocalLines{Status: store.LocalLinesNotFound, Reason: "the indexed lines are not in the local file"}
 	}
-	if strings.Contains(file[pos+1:], needle) {
+	// Oversized lines can be split mid-line. Even a partial second
+	// occurrence could be the indexed fragment. Include overlaps.
+	if strings.Index(file, block) != strings.LastIndex(file, block) {
 		return &store.LocalLines{Status: store.LocalLinesAmbiguous, Reason: "the indexed lines appear more than once in the local file"}
 	}
 	start := strings.Count(file[:pos], "\n") + 1
-	return &store.LocalLines{Status: store.LocalLinesConfirmed, StartLine: start, EndLine: start + height - 1, SkipHeader: skip}
+	return &store.LocalLines{Status: store.LocalLinesConfirmed, StartLine: start, EndLine: start + height - 1, Preview: block}
+}
+
+// Only AST symbols retain their outer whitespace. The fallback scanner
+// keeps each LF and the accumulator adds another. Require every separator
+// to agree with the indexed height, never collapse arbitrary blank lines.
+func indexedBlock(content string, height int) (block string, exact bool) {
+	block = strings.TrimSuffix(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
+	breaks := strings.Count(block, "\n")
+	header, body, _ := strings.Cut(block, "\n")
+	switch {
+	case astHeader.MatchString(header):
+		// A split symbol may end in LF or contain only its label.
+		// A label followed by a double LF can also be ordinary code.
+		if breaks != height || strings.HasSuffix(content, "\n") || (height == 2 && strings.HasPrefix(body, "\n")) {
+			return "", false
+		}
+		block, exact = strings.TrimSuffix(body, "\r"), true
+	case breaks == height-1:
+		// Already one line per source line.
+	case breaks%2 == 0 && breaks/2 == height-1 && strings.Count(block, "\n\n") == height-1:
+		block = strings.ReplaceAll(block, "\n\n", "\n")
+		for line := range strings.SplitSeq(block, "\n") {
+			if strings.TrimSpace(line) == "" {
+				return "", false // blank lines terminate fallback chunks
+			}
+		}
+	default:
+		return "", false
+	}
+	if strings.TrimSpace(block) == "" {
+		return "", false
+	}
+	return block, exact
+}
+
+// Return the preceding LF. Only whitespace outside the block may have
+// been lost to TrimSpace, never whitespace on an interior line.
+func findBlock(file, block string, exact bool) int {
+	if exact {
+		return strings.Index(file, "\n"+block+"\n")
+	}
+	for offset := 0; offset < len(file); {
+		i := strings.Index(file[offset:], block)
+		if i < 0 {
+			break
+		}
+		i += offset
+		start := strings.LastIndexByte(file[:i], '\n')
+		tail, _, _ := strings.Cut(file[i+len(block):], "\n")
+		if start >= 0 && strings.TrimSpace(file[start+1:i]) == "" && strings.TrimSpace(tail) == "" {
+			return start
+		}
+		// A second occurrence on the same line cannot start a full block.
+		end := strings.IndexByte(file[i:], '\n')
+		if end < 0 {
+			break
+		}
+		offset = i + end + 1
+	}
+	return -1
 }
 
 func unavailable(reason string) *store.LocalLines {

@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lgldsilva/semidx/internal/chunker"
+	"github.com/lgldsilva/semidx/internal/indexing"
 	"github.com/lgldsilva/semidx/internal/privacy"
 )
 
@@ -19,14 +20,10 @@ import (
 const maxRelocateFileBytes = 4 << 20
 
 func readLocalFile(root, path string) (string, string) {
-	local := filepath.FromSlash(path)
-	switch {
-	case !fs.ValidPath(path) || !filepath.IsLocal(local) || strings.ContainsAny(path, ":\\\r\n"):
-		return "", "path is outside the checkout"
-	case privacy.IsSensitive(local):
-		return "", "sensitive path is not read"
-	case !chunker.ShouldIndex(local) || !chunker.IsCodeFile(local):
-		return "", "not a source file"
+	slash := strings.ReplaceAll(path, `\`, "/")
+	local := filepath.FromSlash(slash)
+	if reason := rejectPath(root, path, slash, local); reason != "" {
+		return "", reason
 	}
 	info, err := checkLocalPath(root, local)
 	if err != nil {
@@ -38,12 +35,34 @@ func readLocalFile(root, path string) (string, string) {
 	if info.Size() > maxRelocateFileBytes {
 		return "", "file is larger than 4 MiB"
 	}
+	ignored, err := indexing.GitIgnoredIn(root, []string{slash})
+	if err != nil || len(ignored) != 0 {
+		return "", "file is ignored or Git exclusions could not be checked"
+	}
 	f, err := os.OpenInRoot(root, local)
 	if err != nil {
 		return "", "file could not be read"
 	}
 	defer func() { _ = f.Close() }()
-	return readSource(f, info)
+	return readSource(f, info, root, local)
+}
+
+func rejectPath(root, path, slash, local string) string {
+	switch {
+	case !fs.ValidPath(slash) || !filepath.IsLocal(local) || strings.ContainsAny(slash, ":\x00\r\n"):
+		return "path is outside the checkout"
+	case privacy.IsSensitive(local):
+		return "sensitive path is not read"
+	case !chunker.ShouldIndex(local) || !chunker.IsCodeFile(local):
+		return "not a source file"
+	}
+	// A Windows separator can also be a literal Unix filename.
+	if filepath.Separator == '/' && path != slash {
+		if _, err := checkLocalPath(root, path); !errors.Is(err, fs.ErrNotExist) {
+			return "ambiguous checkout path"
+		}
+	}
+	return ""
 }
 
 // OpenInRoot confines symlinks to the root but would allow an alias for a
@@ -72,7 +91,7 @@ func checkLocalPath(root, local string) (fs.FileInfo, error) {
 	return info, nil
 }
 
-func readSource(f *os.File, expected fs.FileInfo) (string, string) {
+func readSource(f fs.File, expected fs.FileInfo, root, local string) (string, string) {
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() || !os.SameFile(expected, info) {
 		return "", "file changed while opening"
@@ -84,10 +103,19 @@ func readSource(f *os.File, expected fs.FileInfo) (string, string) {
 	if len(data) > maxRelocateFileBytes {
 		return "", "file is larger than 4 MiB"
 	}
+	after, err := f.Stat()
+	current, pathErr := checkLocalPath(root, local)
+	if err != nil || pathErr != nil || !unchanged(expected, after) || !unchanged(expected, current) || int64(len(data)) != expected.Size() {
+		return "", "file changed while reading"
+	}
 	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
 		return "", "binary file"
 	}
 	return boundedLines(string(data)), ""
+}
+
+func unchanged(before, after fs.FileInfo) bool {
+	return os.SameFile(before, after) && before.Size() == after.Size() && before.ModTime().Equal(after.ModTime())
 }
 
 // Give the first and last line the same boundaries as interior lines.

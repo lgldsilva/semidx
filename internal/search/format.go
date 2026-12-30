@@ -119,9 +119,9 @@ func previewLocation(r store.SearchResult) (string, int) {
 	if ll.Status != store.LocalLinesConfirmed {
 		return r.Content, 0 // no reliable local numbers for this preview
 	}
-	body := r.Content
-	if ll.SkipHeader {
-		_, body, _ = strings.Cut(body, "\n")
+	body := ll.Preview
+	if body == "" {
+		body = r.Content
 	}
 	visible := strings.TrimLeftFunc(body, unicode.IsSpace)
 	skipped := strings.Count(body[:len(body)-len(visible)], "\n")
@@ -130,7 +130,7 @@ func previewLocation(r store.SearchResult) (string, int) {
 
 func describeLocalLines(path string, ll *store.LocalLines) string {
 	if ll.Status == store.LocalLinesConfirmed {
-		return formatLoc(path, ll.StartLine, ll.EndLine) + " — location confirmed in the current checkout"
+		return formatLoc(strings.ReplaceAll(path, `\`, "/"), ll.StartLine, ll.EndLine) + " — location confirmed in the current checkout"
 	}
 	return fmt.Sprintf("location not confirmed (%s)", ll.Reason)
 }
@@ -197,7 +197,11 @@ func (f GrepFormatter) Format(w io.Writer, resp *Response) error {
 			}
 			continue
 		}
-		full := filepath.Join(f.ProjectPath, r.FilePath)
+		path := r.FilePath
+		if r.LocalLines != nil {
+			path = strings.ReplaceAll(path, `\`, "/")
+		}
+		full := filepath.Join(f.ProjectPath, path)
 		body, line := previewLocation(r)
 		if _, err := fmt.Fprintf(w, "%s:%d:%s\n", full, max(1, line), firstNonEmptyLine(body)); err != nil {
 			return err

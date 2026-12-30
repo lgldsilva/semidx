@@ -28,18 +28,19 @@ func gitIgnoredPaths(projectPath string, relPaths []string) (map[string]bool, er
 	for i, rel := range relPaths {
 		paths[i] = filepath.ToSlash(rel)
 	}
-	ignored, err := ignoredIn(projectPath, paths)
+	ignored, err := GitIgnoredIn(projectPath, paths)
 	if err != nil && !insideGitRepo(projectPath) {
 		return nil, nil
 	}
 	return ignored, err
 }
 
-// ignoredIn is checkIgnore for a tree that may hold other repositories. Git
+// GitIgnoredIn checks slash-separated paths in a known Git tree. An error
+// means even an empty result is inconclusive. Git
 // refuses to judge the files of a submodule from outside, so only the submodule
 // decides about them. A clone that merely sits in the tree obeys the outer rules
 // and also its own, which git does not read from outside (.git/info/exclude).
-func ignoredIn(dir string, paths []string) (map[string]bool, error) {
+func GitIgnoredIn(dir string, paths []string) (map[string]bool, error) {
 	ignored, err := checkIgnore(dir, paths)
 	var links map[string]bool
 	if errors.Is(err, errInSubmodule) {
@@ -54,7 +55,7 @@ func ignoredIn(dir string, paths []string) (map[string]bool, error) {
 		ignored, err = checkIgnore(dir, outer)
 	}
 	for repo, files := range byNestedRepo(dir, links, paths, ignored) {
-		found, repoErr := ignoredIn(filepath.Join(dir, filepath.FromSlash(repo)), files)
+		found, repoErr := GitIgnoredIn(filepath.Join(dir, filepath.FromSlash(repo)), files)
 		err = errors.Join(err, repoErr)
 		for rel := range found {
 			ignored[path.Join(repo, rel)] = true

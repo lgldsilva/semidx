@@ -62,7 +62,7 @@ func TestLocateInFile(t *testing.T) {
 		{"CRLF file, LF chunk", fn, strings.ReplaceAll(fn, "\n", "\r\n") + "\r\n", store.LocalLinesConfirmed, 1, 1 + fnLast},
 		{"LF file, CRLF chunk", strings.ReplaceAll(fn, "\n", "\r\n"), fn + "\n", store.LocalLinesConfirmed, 1, 1 + fnLast},
 		{"block re-indented", fn, strings.ReplaceAll(fn, "\t", "    ") + "\n", store.LocalLinesNotFound, 0, 0},
-		{"first line trimmed like the chunker trims", "func Verify(t string) error {", "\tfunc Verify(t string) error {\n", store.LocalLinesNotFound, 0, 0},
+		{"first line trimmed like the chunker trims", "func Verify(t string) error {", "\tfunc Verify(t string) error {\n", store.LocalLinesConfirmed, 1, 1},
 		{"prose chunk with a blank line", "# Title\n\nbody text", filler(4) + "# Title\n\nbody text\n", store.LocalLinesConfirmed, 5, 7},
 		{"file without trailing newline", fn, filler(1) + fn, store.LocalLinesConfirmed, 2, 2 + fnLast},
 		{"overlapping copies", "a\na", "a\na\na", store.LocalLinesAmbiguous, 0, 0},
@@ -72,7 +72,7 @@ func TestLocateInFile(t *testing.T) {
 		{"block longer than the file", fn, "package main", store.LocalLinesNotFound, 0, 0},
 		{"AST label is not a file line", fnLabel, filler(3) + fn + "\n", store.LocalLinesConfirmed, 4, 4 + fnLast},
 		{"AST label also quoted literally elsewhere", fnLabel, fnLabel + "\n" + fn + "\n", store.LocalLinesAmbiguous, 0, 0},
-		{"label alone is an ordinary line", "[func] Verify", fn, store.LocalLinesNotFound, 0, 0},
+		{"label alone has no source lines", "[func] Verify", fn, store.LocalLinesUnavailable, 0, 0},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -146,7 +146,7 @@ func TestLocateResultsConfirmsTheSameRepository(t *testing.T) {
 	cases := map[string]*store.Project{
 		"server project registered over https": {Name: "app", SourceType: "git", GitURL: "https://github.com/acme/app.git", Identity: "app"},
 		"pushed project carrying the origin":   {Name: "app", SourceType: "push", GitURL: "git@github.com:acme/app.git", Identity: "app"},
-		"project keyed by the git identity":    {Name: "app", Identity: gitmeta.Resolve(ctx, repo).Identity},
+		"project keyed by the git identity":    {Name: "app", GitURL: "https://github.com/acme/app", Identity: gitmeta.Resolve(ctx, repo).Identity},
 	}
 	for name, p := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -281,6 +281,7 @@ func TestRejectUnsafeLocalMatches(t *testing.T) {
 func TestConflictingOrigins(t *testing.T) {
 	for _, tc := range []struct{ origin, remote, id string }{
 		{"https://host/org/app", "https://host/org/App", "app"},
+		{"https://host/org/app", "", "remote:host/org/app"},
 		{"https://host:8443/org/app", "https://host/8443/org/app", "app"},
 		{"https://host/org/app", "https://host/other/app", "remote:host/org/app"},
 		{"https://host/org/app", "https://host/org/app", "remote:host/other/app"},
