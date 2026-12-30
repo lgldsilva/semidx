@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { SearchHit } from '../../api'
 import { Button } from '../../components/Button'
 import { Card } from '../../components/Card'
@@ -8,8 +8,8 @@ import { contextMarkdown } from './contextMarkdown'
 
 type Format = 'references' | 'snippets'
 
-const COPY_FAILED =
-  'Copy failed — the browser blocked the clipboard. Select the preview text and copy it manually.'
+const COPIED_MS = 1600
+const COPY_FAILED = 'Copy failed — the browser blocked the clipboard.'
 
 export interface SelectionBarProps {
   /** Selected hits, in result order. */
@@ -18,33 +18,53 @@ export interface SelectionBarProps {
   query: string
   /** Project for hits that carry none (single-project searches). */
   fallbackProject?: string
+  /** The submitted search owns any failure, even when no hits remain selected. */
+  request?: object
+  /** Incremented when a result path replaces the clipboard contents. */
+  pathCopies?: number
   onClear: () => void
 }
 
 /** A write can outlive the selection. Keep its lock while the controls are hidden. */
 export function SelectionBar(props: SelectionBarProps) {
-  const [pending, setPending] = useState(false)
-  if (props.hits.length === 0) return null
+  const [state, setState] = useState<'idle' | 'pending' | { failedFor?: object }>('idle')
+  const failed = typeof state === 'object' && state.failedFor === props.request
+  if (props.hits.length === 0) {
+    return failed ? <output className="text-sm text-danger">{COPY_FAILED}</output> : null
+  }
 
   async function write(text: string) {
-    setPending(true)
+    setState('pending')
     try {
       await navigator.clipboard.writeText(text)
+      setState('idle')
       return true
     } catch {
+      setState({ failedFor: props.request })
       return false
-    } finally {
-      setPending(false)
     }
   }
 
-  return <ActiveSelectionBar selection={props} pending={pending} write={write} />
+  return <ActiveSelectionBar selection={props} pending={state === 'pending'} failed={failed} write={write} />
 }
 
 interface ActiveSelectionProps {
   selection: SelectionBarProps
   pending: boolean
+  failed: boolean
   write: (text: string) => Promise<boolean>
+}
+
+function useCopyConfirmation(text: string, pathCopies: number | undefined) {
+  const [copied, setCopied] = useState<{ text: string; pathCopies?: number } | null>(null)
+  // Discard the confirmation permanently, even if the user restores the same preview.
+  if (copied && (copied.text !== text || copied.pathCopies !== pathCopies)) setCopied(null)
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(null), COPIED_MS)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+  return { copied, setCopied }
 }
 
 /**
@@ -52,23 +72,21 @@ interface ActiveSelectionProps {
  * format first, and Copy always writes the text on screen. References are the
  * default; snippets appear only on request, and the query only when ticked.
  */
-function ActiveSelectionBar({ selection, pending, write }: ActiveSelectionProps) {
-  const { hits, query, fallbackProject, onClear } = selection
+function ActiveSelectionBar({ selection, pending, failed, write }: ActiveSelectionProps) {
+  const { hits, query, fallbackProject, pathCopies, onClear } = selection
   const [includeQuery, setIncludeQuery] = useState(false)
   const [format, setFormat] = useState<Format>('references')
-  const [outcome, setOutcome] = useState<{ text: string; ok: boolean } | null>(null)
 
   const text = contextMarkdown(hits, {
     query: includeQuery ? query : undefined,
     includeContent: format === 'snippets',
     fallbackProject,
   })
-  const verdict = outcome?.text === text ? outcome.ok : null
+  const { copied, setCopied } = useCopyConfirmation(text, pathCopies)
 
   async function copy() {
-    setOutcome(null)
-    const ok = await write(text)
-    setOutcome({ text, ok })
+    setCopied(null)
+    if (await write(text)) setCopied({ text, pathCopies })
   }
 
   const rows = Math.min(12, Math.max(3, text.split('\n').length))
@@ -130,10 +148,9 @@ function ActiveSelectionBar({ selection, pending, write }: ActiveSelectionProps)
           <Button size="sm" disabled={pending} onClick={() => void copy()}>
             {pending ? 'Copying…' : 'Copy'}
           </Button>
-          <output
-            className={cx('text-sm', verdict === true && 'text-success', verdict === false && 'text-danger')}
-          >
-            {verdict === true ? 'Copied' : verdict === false ? COPY_FAILED : ''}
+          <output className={cx('text-sm', copied && 'text-success', failed && 'text-danger')}>
+            {copied && 'Copied'}
+            {failed && `${COPY_FAILED} Select the preview text and copy it manually.`}
           </output>
         </div>
       </Card>

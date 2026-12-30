@@ -34,11 +34,13 @@ export function SearchHits({
   results,
   fallbackProject,
   selection,
+  onPathCopied,
 }: {
   results: SearchHit[]
   fallbackProject?: string
   /** When given, each hit gets a selection checkbox; without it nothing changes. */
   selection?: HitSelection
+  onPathCopied?: () => void
 }) {
   if (results.length === 0) return null
   return (
@@ -53,6 +55,7 @@ export function SearchHits({
             rank={i + 1}
             index={i}
             selection={selection}
+            onPathCopied={onPathCopied}
           />
         )
       })}
@@ -66,6 +69,7 @@ type SearchHitCardProps = Readonly<{
   rank: number
   index: number
   selection?: HitSelection
+  onPathCopied?: () => void
 }>
 
 /** Checkbox in front of a hit; absent (and nothing else changes) without a controller. */
@@ -92,13 +96,14 @@ function SelectHitCheckbox({
   )
 }
 
-function SearchHitCard({ hit, project, rank, index, selection }: SearchHitCardProps) {
+function SearchHitCard({ hit, project, rank, index, selection, onPathCopied }: SearchHitCardProps) {
   const [copied, setCopied] = useState('')
   const pathLabel = `${hit.path}:${hit.start_line}`
   const location = hitLocation(hit)
 
   function copyPath() {
     void navigator.clipboard.writeText(pathLabel).then(() => {
+      onPathCopied?.()
       setCopied(pathLabel)
       window.setTimeout(() => setCopied((current) => (current === pathLabel ? '' : current)), 1600)
     })

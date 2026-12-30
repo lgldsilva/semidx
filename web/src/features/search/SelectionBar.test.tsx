@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SearchHit } from '../../api'
 import { contextMarkdown } from './contextMarkdown'
@@ -43,6 +43,7 @@ function preview() {
 }
 
 afterEach(() => {
+  vi.useRealTimers()
   vi.restoreAllMocks()
   Reflect.deleteProperty(navigator, 'clipboard')
 })
@@ -169,11 +170,60 @@ describe('SelectionBar', () => {
     expect(screen.getByRole('status')).toBeEmptyDOMElement()
   })
 
-  it('hides the verdict once the text changes and clears through the parent', async () => {
+  it.each([
+    { change: 'adding a hit', hits: HITS },
+    { change: 'clearing the selection', hits: [] },
+  ])('keeps a late failure visible after $change and until retry', async ({ hits }) => {
+    let fail!: () => void
+    const write = mockClipboard(() => new Promise<void>((_, reject) => { fail = reject }))
+    const { rerender, onClear } = renderBar({ hits: [A] })
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+    rerender(<SelectionBar hits={hits} query={QUERY} onClear={onClear} />)
+    await act(async () => fail())
+    expect(screen.getByRole('status')).toHaveTextContent('Copy failed')
+    if (!hits.length) expect(screen.queryByLabelText('Preview')).not.toBeInTheDocument()
+
+    rerender(<SelectionBar hits={[B]} query={QUERY} onClear={onClear} />)
+    expect(screen.getByRole('status')).toHaveTextContent('Copy failed')
+    write.mockResolvedValueOnce(undefined)
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Copied'))
+  })
+
+  it('does not report a late failure in a different search with the same query', async () => {
+    let fail!: () => void
+    mockClipboard(() => new Promise<void>((_, reject) => { fail = reject }))
+    const { rerender, onClear } = renderBar({ request: { project: 'semidx' }, hits: [A] })
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+    rerender(<SelectionBar request={{ project: 'other' }} hits={[B]} query={QUERY} onClear={onClear} />)
+    await act(async () => fail())
+    expect(screen.getByRole('status')).toBeEmptyDOMElement()
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeEnabled()
+  })
+
+  it('expires success 1600 ms after the most recent successful copy', async () => {
+    vi.useFakeTimers()
+    mockClipboard()
+    renderBar()
+    const copy = screen.getByRole('button', { name: 'Copy' })
+    const status = screen.getByRole('status')
+    await act(async () => { fireEvent.click(copy) })
+    expect(status).toHaveTextContent('Copied')
+    act(() => vi.advanceTimersByTime(1000))
+    await act(async () => { fireEvent.click(copy) })
+    act(() => vi.advanceTimersByTime(1599))
+    expect(status).toHaveTextContent('Copied')
+    act(() => vi.advanceTimersByTime(1))
+    expect(status).toBeEmptyDOMElement()
+  })
+
+  it('discards success once the text changes and clears through the parent', async () => {
     const writeText = mockClipboard()
     const { onClear } = renderBar()
     fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Copied'))
+    fireEvent.click(screen.getByLabelText('Include query'))
+    expect(screen.getByRole('status')).toBeEmptyDOMElement()
     fireEvent.click(screen.getByLabelText('Include query'))
     expect(screen.getByRole('status')).toBeEmptyDOMElement()
     fireEvent.click(screen.getByRole('button', { name: 'Clear selection' }))

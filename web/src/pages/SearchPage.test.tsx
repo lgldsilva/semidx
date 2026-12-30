@@ -175,6 +175,43 @@ describe('SearchPage selection and copy', () => {
     expect(screen.getByRole('checkbox', { name: ALPHA })).not.toBeChecked()
   })
 
+  it('dismisses selection success when another result path is copied', async () => {
+    const write = mockClipboard()
+    mockSearch({ results: HITS })
+    renderSearch()
+    await search('service')
+    fireEvent.click(await screen.findByLabelText(ALPHA))
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+    await screen.findByText('Copied')
+    const path = screen.getAllByRole('button', { name: 'Copy path' })[1]
+    await act(async () => { fireEvent.click(path) })
+    expect(path).toHaveTextContent('Copied')
+    expect(write).toHaveBeenLastCalledWith('internal/search/service.go:5')
+    expect(screen.getByRole('status')).toBeEmptyDOMElement()
+  })
+
+  it('dismisses success when a path copied during a search finishes last', async () => {
+    let finishPath!: () => void
+    const write = mockClipboard()
+    write.mockImplementationOnce(() => new Promise<void>(resolve => { finishPath = resolve }))
+    const spy = mockSearch({ results: [HITS[0]] })
+    renderSearch()
+    await search('first')
+    const path = await screen.findByRole('button', { name: 'Copy path' })
+    let finishSearch!: (response: SearchResponse) => void
+    spy.mockImplementationOnce(() => new Promise(resolve => { finishSearch = resolve }))
+    await search('second')
+    fireEvent.click(path)
+    expect(write).toHaveBeenCalledWith('internal/search/service.go:309')
+
+    await act(async () => finishSearch({ results: [HITS[1]], fallback: false }))
+    fireEvent.click(screen.getByLabelText(BETA))
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }))
+    await screen.findByText('Copied')
+    await act(async () => finishPath())
+    expect(screen.getByRole('status')).toBeEmptyDOMElement()
+  })
+
   it('names a hit without a project after the searched project', async () => {
     mockSearch({ results: [HITS[2]] })
     render(

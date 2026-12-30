@@ -69,6 +69,7 @@ export function SearchPage() {
   // Keep the previous cards readable during a search, but never selectable.
   const current = completed?.request === request
   const selection = useHitSelection(current ? results : undefined)
+  const [pathCopies, setPathCopies] = useState(0)
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
   const [recent, setRecent] = useState(loadRecentSearches)
@@ -288,9 +289,12 @@ export function SearchPage() {
         results={results}
         fallbackProject={fallbackProject}
         selection={current ? { ids: selection.ids, onToggle: selection.toggle } : undefined}
+        onPathCopied={() => setPathCopies(count => count + 1)}
       />
       <SelectionBar
         hits={selection.hits}
+        request={request}
+        pathCopies={pathCopies}
         query={completed?.request.query ?? ''}
         fallbackProject={fallbackProject}
         onClear={selection.clear}
