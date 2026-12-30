@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api, ApiError, type Project, type SearchHit, type SearchResponse } from '../api'
 import { Alert } from '../components/Alert'
@@ -8,6 +8,8 @@ import { EmptyState } from '../components/EmptyState'
 import { Checkbox, Input, Select } from '../components/Input'
 import { Code } from '../components/Snippet'
 import { SearchHits } from '../features/search/SearchHits'
+import { SelectionBar } from '../features/search/SelectionBar'
+import { useHitSelection } from '../features/search/useHitSelection'
 import { cx } from '../lib/cx'
 import { loadRecentSearches, rememberSearch } from '../lib/recentSearches'
 
@@ -29,9 +31,7 @@ function responseMeta(response: SearchResponse): string {
   return ''
 }
 
-function searchProject(scopeAll: boolean, project: string): string | undefined {
-  return scopeAll ? undefined : project
-}
+const NO_RESULTS: SearchHit[] = []
 
 function isAbortError(error: unknown): boolean {
   return error instanceof DOMException && error.name === 'AbortError'
@@ -53,17 +53,25 @@ export function SearchPage() {
   const [top, setTop] = useState(urlTop)
   const [graph, setGraph] = useState(urlGraph)
   const [graphDepth, setGraphDepth] = useState(urlDepth)
-  const [results, setResults] = useState<SearchHit[]>([])
-  const [fallback, setFallback] = useState(false)
-  const [degraded, setDegraded] = useState(false)
-  const [retryAfterMs, setRetryAfterMs] = useState(0)
-  const [searchRoute, setSearchRoute] = useState('')
-  const [searchModel, setSearchModel] = useState('')
-  const [tookMs, setTookMs] = useState(0)
-  const [ran, setRan] = useState(false)
+  // Only committed search parameters identify a request. Draft edits never relabel hits.
+  const request = useMemo(() => ({
+    query: urlQuery.trim(),
+    project: urlAll || !urlProject ? undefined : urlProject,
+    all: urlAll || !urlProject,
+    top: urlTop,
+    graph: urlGraph,
+    graph_depth: urlDepth,
+  }), [urlQuery, urlProject, urlAll, urlTop, urlGraph, urlDepth])
+  const [completed, setCompleted] = useState<{ request: typeof request; response: SearchResponse }>()
+  const response = completed?.response
+  const results = response?.results ?? NO_RESULTS
+  const fallbackProject = response?.resolved_project || completed?.request.project
+  // Keep the previous cards readable during a search, but never selectable.
+  const current = completed?.request === request
+  const selection = useHitSelection(current ? results : undefined)
+  const [pathCopies, setPathCopies] = useState(0)
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
-  const [meta, setMeta] = useState('')
   const [recent, setRecent] = useState(loadRecentSearches)
 
   useEffect(() => {
@@ -80,57 +88,30 @@ export function SearchPage() {
   }, [urlQuery, urlProject, urlAll, urlTop, urlGraph, urlDepth])
 
   useEffect(() => {
-    if (!urlQuery.trim()) {
+    setErr('')
+    if (!request.query) {
+      setCompleted(undefined)
       setBusy(false)
       return
     }
-    const scopeAll = urlAll || !urlProject
-    let cancelled = false
     const ac = new AbortController()
     void (async () => {
-      setErr('')
       setBusy(true)
-      setRan(true)
       try {
-        const res = await api.search({
-          query: urlQuery.trim(),
-          project: searchProject(scopeAll, urlProject),
-          all: scopeAll,
-          top: urlTop,
-          graph: urlGraph,
-          graph_depth: urlDepth,
-          signal: ac.signal,
-        })
-        if (cancelled) return
-        setResults(res.results ?? [])
-        setFallback(res.fallback)
-        setDegraded(res.degraded ?? false)
-        setRetryAfterMs(res.retry_after_ms ?? 0)
-        setSearchRoute(responseRoute(res))
-        setSearchModel(res.model ?? '')
-        setTookMs(res.took_ms ?? 0)
-        setMeta(responseMeta(res))
-        setRecent(rememberSearch(urlQuery.trim(), scopeAll ? undefined : urlProject))
+        const response = await api.search({ ...request, signal: ac.signal })
+        if (ac.signal.aborted) return
+        setCompleted({ request, response })
+        setRecent(rememberSearch(request.query, request.project))
       } catch (ex) {
-        if (isAbortError(ex)) return
-        if (cancelled) return
-        setResults([])
-        setFallback(false)
-        setDegraded(false)
-        setSearchRoute('')
-        setSearchModel('')
-        setTookMs(0)
+        if (ac.signal.aborted || isAbortError(ex)) return
+        setCompleted(undefined)
         setErr(ex instanceof ApiError ? ex.message : 'search failed')
       } finally {
-        if (!cancelled) setBusy(false)
+        if (!ac.signal.aborted) setBusy(false)
       }
     })()
-    return () => {
-      cancelled = true
-      ac.abort()
-      setBusy(false)
-    }
-  }, [urlQuery, urlProject, urlAll, urlTop, urlGraph, urlDepth])
+    return () => ac.abort()
+  }, [request])
 
   function commit(next: {
     query: string
@@ -157,7 +138,8 @@ export function SearchPage() {
     commit({ query, project, all, top, graph, graphDepth })
   }
 
-  const retrySeconds = Math.round(retryAfterMs / 1000)
+  const retrySeconds = Math.round((response?.retry_after_ms ?? 0) / 1000)
+  const meta = response ? responseMeta(response) : ''
 
   return (
     <div>
@@ -274,36 +256,49 @@ export function SearchPage() {
       </Card>
 
       {err && <Alert kind="error">{err}</Alert>}
-      {degraded ? (
+      {response?.degraded ? (
         <Alert kind="warning">
           Keyword results — embedding temporarily unavailable
           {retrySeconds > 0 ? ` (try again in ~${retrySeconds}s)` : ''}.
         </Alert>
       ) : (
-        fallback && (
+        response?.fallback && (
           <Alert kind="error">
             Keyword fallback — embeddings unavailable for this query.
           </Alert>
         )
       )}
-      {(meta || tookMs > 0 || searchRoute) && (
+      {response && (
         <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted" aria-live="polite">
           {meta && <span>{meta}</span>}
-          {searchRoute && <span className="rounded-full border border-border px-2 py-0.5">route: {searchRoute}</span>}
-          {searchModel && <span className="rounded-full border border-border px-2 py-0.5">model: {searchModel}</span>}
-          {tookMs > 0 && <span className="rounded-full border border-border px-2 py-0.5">{tookMs} ms</span>}
-          {ran && <span>{results.length} result{results.length === 1 ? '' : 's'}</span>}
+          <span className="rounded-full border border-border px-2 py-0.5">route: {responseRoute(response)}</span>
+          {response.model && <span className="rounded-full border border-border px-2 py-0.5">model: {response.model}</span>}
+          {(response.took_ms ?? 0) > 0 && <span className="rounded-full border border-border px-2 py-0.5">{response.took_ms} ms</span>}
+          <span>{results.length} result{results.length === 1 ? '' : 's'}</span>
         </div>
       )}
 
-      {ran && !err && results.length === 0 && (
+      {current && results.length === 0 && (
         <EmptyState title="No matches">
           Try a shorter intent query, switch project, or turn on graph expansion to pull in
           importers and imported packages.
         </EmptyState>
       )}
 
-      <SearchHits results={results} fallbackProject={all || !project ? undefined : project} />
+      <SearchHits
+        results={results}
+        fallbackProject={fallbackProject}
+        selection={current ? { ids: selection.ids, onToggle: selection.toggle } : undefined}
+        onPathCopied={() => setPathCopies(count => count + 1)}
+      />
+      <SelectionBar
+        hits={selection.hits}
+        request={request}
+        pathCopies={pathCopies}
+        query={completed?.request.query ?? ''}
+        fallbackProject={fallbackProject}
+        onClear={selection.clear}
+      />
     </div>
   )
 }

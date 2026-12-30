@@ -180,6 +180,7 @@ which of **CLI · API · Admin UI · MCP** implement it. Gaps are either planned
 | REQ-UI-10 | Dead-code, SBOM, dependency catalog, secrets, diff, alerts, insights surfaces where CLI has them | **partial** | Admin Analyze: dead-code + SBOM + dependency catalog/shared-project view; CLI guide for diff/alerts/insights |
 | REQ-UI-11 | First-run / empty-state guidance (no projects → how to add) | **done** | Projects empty-state onboarding flow |
 | REQ-UI-12 | Show project privacy and observed runtime communication in the portfolio UI | **done** | Project overview/analyze surfaces |
+| REQ-UI-13 | Select search hits and copy them as Markdown context for another agent | **done** | Select hits, preview references by default, optionally include snippets and query, then copy. Selection is in memory and clears on a new search. |
 
 ### 3.7 CLI
 
