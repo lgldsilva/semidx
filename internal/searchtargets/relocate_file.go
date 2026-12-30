@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/lgldsilva/semidx/internal/chunker"
+	"github.com/lgldsilva/semidx/internal/extract"
 	"github.com/lgldsilva/semidx/internal/indexing"
 	"github.com/lgldsilva/semidx/internal/privacy"
 )
@@ -55,6 +56,8 @@ func rejectPath(root, path, slash, local string) string {
 		return "sensitive path is not read"
 	case !chunker.ShouldIndex(local) || !chunker.IsCodeFile(local):
 		return "not a source file"
+	case extract.Supported(local):
+		return "extracted text has no reliable source lines"
 	}
 	// A Windows separator can also be a literal Unix filename.
 	if filepath.Separator == '/' && path != slash {

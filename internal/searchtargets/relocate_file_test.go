@@ -37,12 +37,15 @@ func TestReadSourceRechecksOpenedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = f.Close() }()
-	info, err := os.Stat(root)
+	original := filepath.Join(root, "original.go")
+	writeFile(t, original, fn)
+	info, err := os.Stat(original)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if file, reason := readSource(f, info, filepath.Dir(f.Name()), filepath.Base(f.Name())); file != "" || reason == "" {
-		t.Fatal("accepted a different file")
+	source := &changingFile{f, func() { t.Fatal("read a different file") }}
+	if file, reason := readSource(source, info, root, "original.go"); file != "" || reason != "file changed while opening" {
+		t.Fatalf("unexpected opening result: %q, %q", file, reason)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lgldsilva/semidx/internal/gitexec"
 	"github.com/lgldsilva/semidx/internal/gitmeta"
@@ -22,25 +23,27 @@ func LocateResults(ctx context.Context, resp *search.Response, p *store.Project)
 		return ""
 	}
 	root, reason := checkoutRoot(ctx, p)
-	byPath := make(map[string][]*store.SearchResult)
+	byPath := make(map[string][]localBlock)
 	for i := range resp.Results {
 		hit := &resp.Results[i]
-		switch {
-		case root == "":
+		if root == "" {
 			hit.LocalLines = unavailable(reason)
-		case strings.TrimSpace(hit.Content) == "":
-			hit.LocalLines = unavailable("no indexed lines to locate")
-		default:
-			byPath[hit.FilePath] = append(byPath[hit.FilePath], hit)
+			continue
 		}
+		block, refusal := prepareBlock(hit)
+		if refusal != "" {
+			hit.LocalLines = unavailable(refusal)
+			continue
+		}
+		byPath[hit.FilePath] = append(byPath[hit.FilePath], block)
 	}
-	for path, hits := range byPath {
+	for path, blocks := range byPath {
 		file, refusal := readLocalFile(root, path)
-		for _, hit := range hits {
+		for _, block := range blocks {
 			if refusal != "" {
-				hit.LocalLines = unavailable(refusal)
+				block.hit.LocalLines = unavailable(refusal)
 			} else {
-				hit.LocalLines = locateInFile(hit, file)
+				block.hit.LocalLines = block.locate(file)
 			}
 		}
 	}
@@ -120,16 +123,34 @@ func originKey(raw string) string {
 // discard a known label when the range independently proves one extra line.
 var astHeader = regexp.MustCompile(`^\[(func|method|type|class|interface|enum|record|block|struct|impl|module|protocol)\] \S+$`)
 
-func locateInFile(hit *store.SearchResult, file string) *store.LocalLines {
+type localBlock struct {
+	hit   *store.SearchResult
+	text  string
+	exact bool
+}
+
+func prepareBlock(hit *store.SearchResult) (localBlock, string) {
+	if strings.TrimSpace(hit.Content) == "" {
+		return localBlock{}, "no indexed lines to locate"
+	}
 	if hit.StartLine < 1 || hit.EndLine < hit.StartLine {
-		return unavailable("no indexed line range")
+		return localBlock{}, "no indexed line range"
 	}
-	height := hit.EndLine - hit.StartLine + 1
-	block, exact := indexedBlock(hit.Content, height)
+	block, exact := indexedBlock(hit.Content, hit.EndLine-hit.StartLine+1)
 	if block == "" {
-		return unavailable("incomplete indexed block")
+		return localBlock{}, "incomplete indexed block"
 	}
-	pos := findBlock(file, block, exact)
+	return localBlock{hit, block, exact}, ""
+}
+
+func (b localBlock) locate(file string) *store.LocalLines {
+	// splitSymbolChunks leaves the preceding LF on a continuation. It is
+	// a delimiter, not a blank line. Check uniqueness without that LF.
+	block := b.text
+	if b.exact {
+		block = strings.TrimPrefix(block, "\n")
+	}
+	pos := findBlock(file, block, b.exact)
 	if pos < 0 {
 		return &store.LocalLines{Status: store.LocalLinesNotFound, Reason: "the indexed lines are not in the local file"}
 	}
@@ -139,7 +160,12 @@ func locateInFile(hit *store.SearchResult, file string) *store.LocalLines {
 		return &store.LocalLines{Status: store.LocalLinesAmbiguous, Reason: "the indexed lines appear more than once in the local file"}
 	}
 	start := strings.Count(file[:pos], "\n") + 1
-	return &store.LocalLines{Status: store.LocalLinesConfirmed, StartLine: start, EndLine: start + height - 1, Preview: block}
+	// Prior splits can inflate the indexed start. trimRuneBoundary may
+	// also leave the LF on the previous piece before a non-ASCII run.
+	if b.exact && start != b.hit.StartLine && (b.text[0] == '\n' || b.text[0] >= utf8.RuneSelf) {
+		return unavailable("a possible symbol continuation has an unreliable indexed line")
+	}
+	return &store.LocalLines{Status: store.LocalLinesConfirmed, StartLine: start, EndLine: start + strings.Count(block, "\n"), Preview: block}
 }
 
 // Only AST symbols retain their outer whitespace. The fallback scanner
