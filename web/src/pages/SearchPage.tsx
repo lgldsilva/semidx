@@ -8,6 +8,8 @@ import { EmptyState } from '../components/EmptyState'
 import { Checkbox, Input, Select } from '../components/Input'
 import { Code } from '../components/Snippet'
 import { SearchHits } from '../features/search/SearchHits'
+import { SelectionBar } from '../features/search/SelectionBar'
+import { useHitSelection } from '../features/search/useHitSelection'
 import { cx } from '../lib/cx'
 import { loadRecentSearches, rememberSearch } from '../lib/recentSearches'
 
@@ -54,6 +56,7 @@ export function SearchPage() {
   const [graph, setGraph] = useState(urlGraph)
   const [graphDepth, setGraphDepth] = useState(urlDepth)
   const [results, setResults] = useState<SearchHit[]>([])
+  const selection = useHitSelection(results)
   const [fallback, setFallback] = useState(false)
   const [degraded, setDegraded] = useState(false)
   const [retryAfterMs, setRetryAfterMs] = useState(0)
@@ -158,6 +161,7 @@ export function SearchPage() {
   }
 
   const retrySeconds = Math.round(retryAfterMs / 1000)
+  const fallbackProject = all || !project ? undefined : project
 
   return (
     <div>
@@ -303,7 +307,17 @@ export function SearchPage() {
         </EmptyState>
       )}
 
-      <SearchHits results={results} fallbackProject={all || !project ? undefined : project} />
+      <SearchHits
+        results={results}
+        fallbackProject={fallbackProject}
+        selection={{ ids: selection.ids, onToggle: selection.toggle }}
+      />
+      <SelectionBar
+        hits={selection.hits}
+        query={urlQuery.trim()}
+        fallbackProject={fallbackProject}
+        onClear={selection.clear}
+      />
     </div>
   )
 }
