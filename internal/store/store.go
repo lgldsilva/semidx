@@ -128,6 +128,28 @@ type SearchResult struct {
 	Source string
 	// GraphDepth is the BFS hop count when Source is "graph" (0 for seeds).
 	GraphDepth int
+	// LocalLines is set only by the remote CLI after search.
+	LocalLines *LocalLines `json:"-"`
+}
+
+// LocalLinesStatus describes a literal match in the current checkout.
+type LocalLinesStatus string
+
+const (
+	LocalLinesConfirmed   LocalLinesStatus = "confirmed"
+	LocalLinesNotFound    LocalLinesStatus = "not_found"
+	LocalLinesAmbiguous   LocalLinesStatus = "ambiguous"
+	LocalLinesUnavailable LocalLinesStatus = "unavailable"
+)
+
+// LocalLines is embedded in CLI JSON only when --local-lines is requested.
+// Only a confirmed match has a 1-based local range.
+type LocalLines struct {
+	Status     LocalLinesStatus `json:"local_lines"`
+	StartLine  int              `json:"local_start_line,omitempty"`
+	EndLine    int              `json:"local_end_line,omitempty"`
+	Reason     string           `json:"local_lines_reason,omitempty"`
+	SkipHeader bool             `json:"-"` // synthetic AST label, not a source line
 }
 
 // FileHashInfo is one row from the files table used for freshness checks.

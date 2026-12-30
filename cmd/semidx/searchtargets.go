@@ -38,6 +38,7 @@ type searchCall struct {
 	vectorOnly  bool
 	graph       bool
 	graphDepth  int
+	localLines  bool
 }
 
 // runSearchTargets resolves which project(s) to search and runs the query
@@ -52,6 +53,7 @@ type searchCall struct {
 func (d *deps) runSearchTargets(cmd *cobra.Command, projectArg, query, model string, topK int, privacy bool) ([]projSearch, error) {
 	ctx := cmd.Context()
 	graph, graphDepth := searchGraphOpts(cmd)
+	localLines, _ := cmd.Flags().GetBool("local-lines")
 	call := searchCall{
 		projectArg:  projectArg,
 		query:       query,
@@ -62,6 +64,7 @@ func (d *deps) runSearchTargets(cmd *cobra.Command, projectArg, query, model str
 		vectorOnly:  d.vectorOnly,
 		graph:       graph,
 		graphDepth:  graphDepth,
+		localLines:  localLines,
 	}
 	if d.remote() {
 		return d.runRemoteSearch(ctx, call)
@@ -80,7 +83,8 @@ func (d *deps) runRemoteSearch(ctx context.Context, call searchCall) ([]projSear
 		return nil, fmt.Errorf("vector-only benchmark is available in local or postgres mode; remote API does not expose an isolated vector retriever")
 	}
 	api := d.searchAPI()
-	p, err := d.resolveRemoteCLIProject(ctx, api, call.projectArg)
+	catalog := &searchCatalog{ProjectLister: api}
+	p, err := d.resolveRemoteCLIProject(ctx, catalog, call.projectArg)
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +95,37 @@ func (d *deps) runRemoteSearch(ctx context.Context, call searchCall) ([]projSear
 	if err != nil {
 		return nil, err
 	}
-	return []projSearch{{name: p.Name, resp: remoteToResponse(resp, p.Path), took: time.Duration(resp.TookMS) * time.Millisecond, projectPath: p.Path}}, nil
+	one := projSearch{name: p.Name, resp: remoteToResponse(resp, p.Path), took: time.Duration(resp.TookMS) * time.Millisecond, projectPath: p.Path}
+	if call.localLines {
+		if resp.Project != p.Name || !catalog.uniqueName(p.Name) {
+			p = nil // The search endpoint addresses a project by name only.
+		}
+		one.projectPath = searchtargets.LocateResults(ctx, one.resp, p)
+	}
+	return []projSearch{one}, nil
+}
+
+// Preserve the listing used to resolve the target without another request.
+// A path or Git identity can select a project with a duplicate display name.
+type searchCatalog struct {
+	searchtargets.ProjectLister
+	projects []client.Project
+}
+
+func (c *searchCatalog) ListProjects(ctx context.Context) ([]client.Project, error) {
+	projects, err := c.ProjectLister.ListProjects(ctx)
+	c.projects = projects
+	return projects, err
+}
+
+func (c *searchCatalog) uniqueName(name string) bool {
+	matches := 0
+	for _, p := range c.projects {
+		if strings.EqualFold(name, p.Name) {
+			matches++
+		}
+	}
+	return name != "" && matches == 1
 }
 
 // remoteSearchDefaultFallback is used only after cwd resolution of an omitted
@@ -115,6 +149,9 @@ func (d *deps) resolveRemoteCLIProject(ctx context.Context, lister searchtargets
 }
 
 func (d *deps) runLocalSearch(ctx context.Context, call searchCall) ([]projSearch, error) {
+	if call.localLines {
+		return nil, fmt.Errorf("--local-lines requires remote search")
+	}
 	d.applyPrivacy(call.privacy)
 	db, err := d.indexStore(ctx)
 	if err != nil {
